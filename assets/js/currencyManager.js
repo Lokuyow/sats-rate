@@ -4,6 +4,10 @@ import { showNotification } from "./notification.js";
 // CoinGecko API の応答がぶら下がっても初期化が止まらないようにするタイムアウト（ミリ秒）
 const FETCH_TIMEOUT_MS = 10000;
 
+function isValidStoredRates(data) {
+  return data !== null && typeof data === "object" && !Array.isArray(data);
+}
+
 export class CurrencyManager {
   #inFlightFetchCurrencyData = null;
 
@@ -38,6 +42,31 @@ export class CurrencyManager {
     this.onRatesUpdate = callback;
   }
 
+  getExternalCurrencies(selectedCurrencies) {
+    return selectedCurrencies.filter((currency) => currency !== "sats" && currency !== "btc");
+  }
+
+  // localStorage に保存済みの過去レートがあれば同期的に反映し、API 取得の要否を返す（Stale-While-Revalidate）
+  hydrateCachedRates(selectedCurrencies) {
+    const rawStoredData = loadJsonFromStorage("currencyRatesLS", null);
+    const storedData = isValidStoredRates(rawStoredData) ? rawStoredData : null;
+    const filteredCurrencies = this.getExternalCurrencies(selectedCurrencies);
+
+    if (storedData) {
+      this.updateCurrencyRates(storedData);
+      return {
+        hasCachedRates: true,
+        needsFetch: filteredCurrencies.length > 0 && this.doesNeedFetchAPI(storedData, filteredCurrencies),
+      };
+    }
+
+    this.currencyRates = {};
+    return {
+      hasCachedRates: false,
+      needsFetch: filteredCurrencies.length > 0,
+    };
+  }
+
   // 実行中の取得があれば、その Promise をそのまま返して二重リクエストを防ぐ。
   // 呼び出し元は3か所（初期化・オンライン復帰・手動／自動更新）とも同じ
   // selectedCurrencies を渡すため、重なった呼び出しの引数が異なることはない。
@@ -59,8 +88,9 @@ export class CurrencyManager {
   }
 
   async #performFetchCurrencyData(selectedCurrencies) {
-    const storedData = loadJsonFromStorage("currencyRatesLS", null);
-    const filteredCurrencies = selectedCurrencies.filter((currency) => currency !== "sats" && currency !== "btc");
+    const rawStoredData = loadJsonFromStorage("currencyRatesLS", null);
+    const storedData = isValidStoredRates(rawStoredData) ? rawStoredData : null;
+    const filteredCurrencies = this.getExternalCurrencies(selectedCurrencies);
 
     // sats / btc のみ表示の場合は外部レートが不要なため、APIを呼ばずに完了する
     if (filteredCurrencies.length === 0) {
@@ -69,7 +99,7 @@ export class CurrencyManager {
       } else {
         this.currencyRates = {};
       }
-      return;
+      return { updated: false, usedFallback: false, failed: false };
     }
 
     const needFetchAPI = this.doesNeedFetchAPI(storedData, filteredCurrencies);
@@ -80,13 +110,16 @@ export class CurrencyManager {
         this.updateCurrencyRates(currencyData);
         localStorage.setItem("currencyRatesLS", JSON.stringify(currencyData));
         this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
+        return { updated: true, usedFallback: false, failed: false };
       } catch (error) {
         console.error("Error fetching currency data:", error);
         this.handleFetchError(storedData, filteredCurrencies);
+        return { updated: false, usedFallback: Boolean(storedData), failed: true };
       }
     } else {
       console.log("Local storage data is up-to-date. Skipping API request.");
       this.updateCurrencyRates(storedData);
+      return { updated: false, usedFallback: false, failed: false };
     }
   }
 
@@ -190,6 +223,9 @@ export class CurrencyManager {
   }
 
   isDataOutdated(lastUpdatedAt) {
+    if (!Number.isFinite(lastUpdatedAt)) {
+      return true;
+    }
     const lastUpdatedTimestamp = lastUpdatedAt;
     const currentTime = Math.floor(Date.now() / 1000);
     // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする

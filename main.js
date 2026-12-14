@@ -47,6 +47,8 @@ const DEFAULT_SELECTED_CURRENCIES = ["sats", "btc", "jpy", "usd", "eur"];
 const RESERVED_QUERY_PARAMS = new Set(["d", "currencies", "ts", "img_id", "lang"]);
 let isServiceWorkerUpdateReady = false;
 let isServiceWorkerUpdateBusy = false;
+let hasUserEditedSinceInit = false;
+let initialRatesFetchPromise = null;
 
 // 自動更新モードフラグ（初期値はローカルストレージから取得、未設定の場合はtrue）
 const storedAutoUpdateEnabled = loadJsonFromStorage("autoUpdateEnabledLS", true);
@@ -337,7 +339,12 @@ function buildCalculatedValues(inputField, inputValue) {
   return nextValues;
 }
 
-async function initializeApp() {
+export async function initializeApp() {
+  hasUserEditedSinceInit = false;
+  lastUpdatedTimestamp = null;
+  initialRatesFetchPromise = null;
+  updateStoredCurrencyRates({});
+
   // CurrencyManagerのインスタンスを作成
   currencyManager.setRatesUpdateCallback(updateGlobalCurrencyRates);
 
@@ -346,7 +353,8 @@ async function initializeApp() {
 
   initializeGlobalValues();
 
-  await currencyManager.fetchCurrencyData(selectedCurrencies);
+  // ローカルストレージに過去レートがあれば即座に反映し、API 取得要否だけを判定する（Stale-While-Revalidate）
+  const { needsFetch } = currencyManager.hydrateCachedRates(selectedCurrencies);
 
   // UIを更新
   currencyManager.updateCurrencyInputs(selectedCurrencies);
@@ -374,14 +382,63 @@ async function initializeApp() {
     });
   setupEventListeners();
   updateLightningUiPlaceholder();
-  checkAndUpdateElements();
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("languageChange", updateLightningUiPlaceholder);
   setupThemeToggle();
   setupLazyLoadedPosDialogHandlers();
 
-  // 計算
+  // キャッシュ値（未取得時は sats⇄BTC のみ）で即座に初期計算・表示
   prepareAndCalculate(baseCurrencyValue);
+  checkAndUpdateElements({ allowAutoUpdate: false });
+
+  // 必要な場合のみ裏側で最新レートを取得し、UI 操作をブロックしない
+  initialRatesFetchPromise = needsFetch
+    ? fetchRatesInBackgroundOnStartup()
+    : Promise.resolve({ updated: false, usedFallback: false, failed: false });
+}
+
+export function getInitialRatesFetchPromise() {
+  return initialRatesFetchPromise;
+}
+
+function setUpdatePricesBusyState(isBusy) {
+  const updatePricesElement = document.getElementById("update-prices");
+  if (!updatePricesElement) {
+    return;
+  }
+
+  updatePricesElement.classList.toggle("updating", isBusy);
+  const svg = updatePricesElement.querySelector("svg");
+  if (svg) {
+    svg.classList.toggle("rotated", isBusy);
+  }
+}
+
+function recalculateAfterRatesUpdate() {
+  if (hasUserEditedSinceInit) {
+    if (lastUpdatedField) {
+      calculateValues(lastUpdatedField);
+    }
+    return;
+  }
+
+  prepareAndCalculate(baseCurrencyValue);
+}
+
+async function fetchRatesInBackgroundOnStartup() {
+  setUpdatePricesBusyState(true);
+  try {
+    const result = await currencyManager.fetchCurrencyData(selectedCurrencies);
+    recalculateAfterRatesUpdate();
+    return result;
+  } catch (error) {
+    console.error("An error occurred while fetching currency data in background:", error);
+    return { updated: false, usedFallback: false, failed: true };
+  } finally {
+    setUpdatePricesBusyState(false);
+    // 取得直後の失敗時に autoUpdateEnabled で即時再帰ループしないよう自動更新を抑止
+    checkAndUpdateElements({ allowAutoUpdate: false });
+  }
 }
 
 function setupEventListeners() {
@@ -537,7 +594,7 @@ async function handleOnline() {
   void checkForServiceWorkerUpdates().catch((error) => {
     console.error("An error occurred while checking for updates after reconnecting:", error);
   });
-  checkAndUpdateElements();
+  checkAndUpdateElements({ allowAutoUpdate: false });
 }
 
 function sanitizeSelectedCurrencies(candidateCurrencies) {
@@ -658,6 +715,10 @@ function processGlobalValues(queryParamsBase) {
 
 // キーボードから入力したときの直接入力フィールドの処理
 function handleInputFormatting(event) {
+  if (event?.type === "input" || event?.type === "paste") {
+    hasUserEditedSinceInit = true;
+  }
+
   const inputElement = event.target;
   addCommasToInput(inputElement);
 
@@ -701,13 +762,20 @@ function prepareAndCalculate(baseCurrencyValue) {
     const formattedValue = formatCurrency(currencyValue, baseCurrency, selectedLocale, true);
 
     // 通貨の入力フィールドにフォーマットされた値を設定
-    currencyInputField.value = formattedValue;
+    if (currencyInputField.value !== formattedValue) {
+      currencyInputField.value = formattedValue;
+    }
 
     // calculateValues 関数を呼び出して計算を実行
     calculateValues(baseCurrency, currencyValue);
   } else {
     console.error("Base currency is not valid or element does not exist.");
   }
+}
+
+function handleUserCurrencyInput(inputField, sourceValue = null) {
+  hasUserEditedSinceInit = true;
+  calculateValues(inputField, sourceValue);
 }
 
 // 計算
@@ -731,9 +799,11 @@ function calculateValues(inputField, sourceValue = null) {
     if (element) {
       // 直接入力ボックス
       if (currency === inputField) {
-        // カーソル位置の維持
-        const caretPos = element.selectionStart;
-        element.setSelectionRange(caretPos, caretPos);
+        // フォーカス中の入力欄のみカーソル位置を維持（非同期レート反映時に選択状態を壊さない）
+        if (document.activeElement === element && typeof element.setSelectionRange === "function") {
+          const caretPos = element.selectionStart;
+          element.setSelectionRange(caretPos, caretPos);
+        }
       } else {
         // 値のフォーマットと更新（レートが無い通貨は 0 と誤認させないよう「—」を表示）
         const formattedValue =
@@ -851,8 +921,26 @@ function calculateSignificantDigits(inputDigits) {
   return Math.min(dynamicSignificantDigits, 10);
 }
 
+function getElapsedSecondsSinceLastUpdate() {
+  if (!Number.isFinite(lastUpdatedTimestamp)) {
+    return Infinity;
+  }
+
+  // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
+  return Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
+}
+
 // データ取得日時のunixtimeの変換と表示
 function updateLastUpdated(timestamp) {
+  if (!Number.isFinite(timestamp)) {
+    lastUpdatedTimestamp = null;
+    const lastUpdatedElement = document.getElementById("last-updated");
+    if (lastUpdatedElement) {
+      lastUpdatedElement.textContent = "";
+    }
+    return "";
+  }
+
   const updatedAt = new Date(timestamp * 1000);
   const userLocale = navigator.language || navigator.userLanguage;
   const formatter = new Intl.DateTimeFormat(userLocale, {
@@ -868,18 +956,18 @@ function updateLastUpdated(timestamp) {
 }
 
 // ページ読み込みもしくは表示状態が変わった際の要素更新処理
-export function checkAndUpdateElements() {
-  // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
-  const diffTime = Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
+export function checkAndUpdateElements({ allowAutoUpdate = true } = {}) {
+  const diffTime = getElapsedSecondsSinceLastUpdate();
   const updatePricesElement = document.getElementById("update-prices");
   const lastUpdatedElement = document.getElementById("last-updated");
 
-  updateElementClass(updatePricesElement, diffTime >= 610);
-  updateElementClass(lastUpdatedElement, diffTime >= 610);
+  updateElementClass(updatePricesElement, diffTime >= 610, { allowAutoUpdate });
+  updateElementClass(lastUpdatedElement, diffTime >= 610, { allowAutoUpdate });
 
   // 既存のタイマーをクリア
   if (updateTimer) {
     clearTimeout(updateTimer);
+    updateTimer = null;
   }
 
   // 610秒経過していない場合、残り時間をタイマーにセット
@@ -910,8 +998,7 @@ function handleVisibilityChange() {
 
 // レート更新ボタンを押したとき
 async function updateElementsBasedOnTimestamp() {
-  // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
-  const diffTime = Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
+  const diffTime = getElapsedSecondsSinceLastUpdate();
 
   const updatePricesElement = document.getElementById("update-prices");
   const lastUpdatedElement = document.getElementById("last-updated");
@@ -972,12 +1059,16 @@ async function updateElementsBasedOnTimestamp() {
 }
 
 // 変更後のupdateElementClass関数
-function updateElementClass(element, isOutdated) {
+function updateElementClass(element, isOutdated, { allowAutoUpdate = true } = {}) {
+  if (!element) {
+    return;
+  }
+
   if (isOutdated) {
     element.classList.add("outdated");
     element.classList.remove("recent");
     // 自動更新が有効かつ更新中でなければ、直ちに更新処理を実行
-    if (element.id === "update-prices" && autoUpdateEnabled && !element.classList.contains("updating")) {
+    if (allowAutoUpdate && element.id === "update-prices" && autoUpdateEnabled && !element.classList.contains("updating")) {
       element.classList.add("updating");
       void updateElementsBasedOnTimestamp();
     }
@@ -1006,10 +1097,12 @@ function isMobileDevice() {
 
 //計算元の入力ボックスの色を変更
 function changeBackgroundColorFromId(id) {
-  currencyInputFields.forEach((input) => input.classList.remove("last-input-field"));
+  currencyInputFields.forEach((input) => input?.classList.remove("last-input-field"));
 
   const targetInput = document.getElementById(id);
-  targetInput.classList.add("last-input-field");
+  if (targetInput) {
+    targetInput.classList.add("last-input-field");
+  }
 }
 
 function setupLazyLoadedClipboardHandlers() {
@@ -1047,6 +1140,7 @@ function setupLazyLoadedClipboardHandlers() {
 
 // クリップボードから貼り付け
 async function pasteFromClipboardToInput(currency) {
+  hasUserEditedSinceInit = true;
   const clipboardShare = await getClipboardShareModule();
   const clipboardData = await clipboardShare.readFromClipboard();
   const inputElement = document.getElementById(currency);
@@ -1243,5 +1337,5 @@ function setupLazyLoadedPosDialogHandlers() {
 
 // index.htmlで使用する関数をグローバルスコープで使用できるようにwindowに追加する
 window.satsRate = {
-  calculateValues,
+  calculateValues: handleUserCurrencyInput,
 };
