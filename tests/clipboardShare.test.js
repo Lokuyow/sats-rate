@@ -23,6 +23,9 @@ function createFakeElement(tagName = "div", { id = "", className = "", dataset =
     style: {},
     parentElement: null,
     children,
+    get isConnected() {
+      return Boolean(globalThis.document?.body?.contains?.(el));
+    },
     classList: {
       add(...names) {
         names.forEach((n) => classes.add(n));
@@ -219,6 +222,7 @@ function setupBrowserEnv() {
 
   const documentMock = {
     body,
+    head: createFakeElement("head"),
     addEventListener() {},
     removeEventListener() {},
     getElementById(id) {
@@ -641,22 +645,17 @@ describe("Issue #103: null ペースト保護", () => {
       },
     });
 
-    let formatCalls = 0;
-    let calcCalls = 0;
+    let inputCalls = 0;
     const result = await mainModule.pasteFromClipboardToInput("sats", {
       loadClipboardShare: async () => clipboardShare,
-      handleInputFormatting: () => {
-        formatCalls += 1;
-      },
-      calculateValues: () => {
-        calcCalls += 1;
+      handleCurrencyInput: () => {
+        inputCalls += 1;
       },
     });
 
     assert.equal(result, false);
     assert.equal(input.value, "12,345");
-    assert.equal(formatCalls, 0);
-    assert.equal(calcCalls, 0);
+    assert.equal(inputCalls, 0);
   });
 
   test("pasteFromClipboardToInput は正常文字列で値を更新し整形・再計算を実行する", async () => {
@@ -672,20 +671,14 @@ describe("Issue #103: null ペースト保護", () => {
     const calls = [];
     const result = await mainModule.pasteFromClipboardToInput("sats", {
       loadClipboardShare: async () => clipboardShare,
-      handleInputFormatting: ({ target }) => {
-        calls.push(["format", target.value]);
-      },
-      calculateValues: (currency) => {
-        calls.push(["calc", currency]);
+      handleCurrencyInput: ({ target }) => {
+        calls.push([target.id, target.value]);
       },
     });
 
     assert.equal(result, true);
     assert.equal(input.value, "2500");
-    assert.deepEqual(calls, [
-      ["format", "2500"],
-      ["calc", "sats"],
-    ]);
+    assert.deepEqual(calls, [["sats", "2500"]]);
   });
 
   test("pasteFromClipboardToInput は空文字 '' を null ガードで弾かない", async () => {
@@ -698,18 +691,17 @@ describe("Issue #103: null ペースト保護", () => {
       },
     });
 
-    let calcCalls = 0;
+    let inputCalls = 0;
     const result = await mainModule.pasteFromClipboardToInput("sats", {
       loadClipboardShare: async () => clipboardShare,
-      handleInputFormatting: () => {},
-      calculateValues: () => {
-        calcCalls += 1;
+      handleCurrencyInput: () => {
+        inputCalls += 1;
       },
     });
 
     assert.equal(result, true);
     assert.equal(input.value, "");
-    assert.equal(calcCalls, 1);
+    assert.equal(inputCalls, 1);
   });
 
   test("pasteFromClipboardToInput は対象 input 要素が存在しない場合も安全に false を返す", async () => {
@@ -723,8 +715,7 @@ describe("Issue #103: null ペースト保護", () => {
 
     const result = await mainModule.pasteFromClipboardToInput("nonexistent", {
       loadClipboardShare: async () => clipboardShare,
-      handleInputFormatting: () => {},
-      calculateValues: () => {},
+      handleCurrencyInput: () => {},
     });
 
     assert.equal(result, false);
