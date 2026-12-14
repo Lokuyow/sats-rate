@@ -21,11 +21,21 @@ const includeExtensions = new Set([
   ".webp",
   ".woff2",
 ]);
-const excludedRelativePaths = new Set(["assets/generated/sw-manifest.js"]);
-const excludedPathPrefixes = [];
+const excludedRelativePaths = new Set([
+  "assets/generated/sw-manifest.js",
+  "assets/images/ogp.png",
+  "assets/images/ogp_en.png",
+  "assets/favicons/android-chrome-192x192.png",
+  "assets/favicons/android-chrome-512x512.png",
+]);
+const onDemandPathPrefixes = ["assets/images/flags/", "assets/images/cryptocurrency-icons/"];
 
 function shouldIncludeRelativePath(relativePath) {
   return !excludedRelativePaths.has(relativePath);
+}
+
+function isOnDemandRelativePath(relativePath) {
+  return onDemandPathPrefixes.some((prefix) => relativePath.startsWith(prefix));
 }
 
 function toWebPath(absolutePath) {
@@ -55,7 +65,7 @@ function collectFiles(directoryPath) {
   return files;
 }
 
-function buildAssetList() {
+function buildAssetGroups() {
   const files = new Set();
 
   for (const relativePath of includeFiles) {
@@ -82,9 +92,21 @@ function buildAssetList() {
     }
   }
 
-  return Array.from(files)
-    .map((absolutePath) => toWebPath(absolutePath))
-    .sort((left, right) => left.localeCompare(right));
+  const assets = [];
+  const onDemandAssets = [];
+
+  for (const webPath of Array.from(files).map((absolutePath) => toWebPath(absolutePath))) {
+    if (isOnDemandRelativePath(webPath.slice(1))) {
+      onDemandAssets.push(webPath);
+    } else {
+      assets.push(webPath);
+    }
+  }
+
+  assets.sort((left, right) => left.localeCompare(right));
+  onDemandAssets.sort((left, right) => left.localeCompare(right));
+
+  return { assets, onDemandAssets };
 }
 
 function getReleaseVersion() {
@@ -109,25 +131,36 @@ function readAssetForRevision(assetPath) {
   return Buffer.from(content.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
 }
 
-function createRevision(assetList) {
-  const hash = crypto.createHash("sha256");
+function createRevisionAndAssetHashes(assets, onDemandAssets) {
+  const allAssets = [...assets, ...onDemandAssets].sort((left, right) => left.localeCompare(right));
+  const revisionHash = crypto.createHash("sha256");
+  const assetHashes = {};
 
-  for (const assetPath of assetList) {
-    hash.update(assetPath);
-    hash.update("\n");
-    hash.update(readAssetForRevision(assetPath));
-    hash.update("\n");
+  for (const assetPath of allAssets) {
+    const content = readAssetForRevision(assetPath);
+    revisionHash.update(assetPath);
+    revisionHash.update("\n");
+    revisionHash.update(content);
+    revisionHash.update("\n");
+
+    assetHashes[assetPath] = crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
   }
 
-  return hash.digest("hex").slice(0, 12);
+  return {
+    revision: revisionHash.digest("hex").slice(0, 12),
+    assetHashes,
+  };
 }
 
 function buildManifestContent() {
-  const assets = buildAssetList();
+  const { assets, onDemandAssets } = buildAssetGroups();
+  const { revision, assetHashes } = createRevisionAndAssetHashes(assets, onDemandAssets);
   const manifest = {
     version: getReleaseVersion(),
-    revision: createRevision(assets),
+    revision,
     assets,
+    onDemandAssets,
+    assetHashes,
   };
 
   return `self.__OSATS_SW_MANIFEST = ${JSON.stringify(manifest, null, 2)};\n`;
