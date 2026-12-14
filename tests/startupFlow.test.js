@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CurrencyManager, createFetchResult, currencyManager } from "../assets/js/currencyManager.js";
+import { CurrencyManager, currencyManager } from "../assets/js/currencyManager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -256,6 +256,10 @@ class StubElement {
         if (sel.startsWith("#")) return el.id === sel.slice(1);
         if (sel === "button[data-nzv-id]") return el.tagName === "BUTTON" && el.attributes.has("data-nzv-id");
         if (sel === "svg") return el.tagName === "SVG";
+        if (/^[a-z]+\.[\w-]+$/i.test(sel)) {
+          const [tag, cls] = sel.split(".");
+          return el.tagName.toLowerCase() === tag.toLowerCase() && el.classList.contains(cls);
+        }
         return el.tagName.toLowerCase() === sel.toLowerCase();
       });
 
@@ -313,14 +317,10 @@ function createTestEnvironment({
       return new StubElement(tag, document);
     },
     createDocumentFragment() {
-      return {
-        isFragment: true,
-        children: [],
-        appendChild(c) {
-          this.children.push(c);
-          return c;
-        },
-      };
+      // querySelector で子要素を引けるよう StubElement を流用する（appendChild 時は子だけが移る）
+      const fragment = new StubElement("#document-fragment", document);
+      fragment.isFragment = true;
+      return fragment;
     },
     getElementById(id) {
       const find = (node) => {
@@ -540,18 +540,6 @@ afterEach(async () => {
   }
 });
 
-describe("createFetchResult", () => {
-  test("未指定のフラグは false で補完され、常に同じ形の結果を返す", () => {
-    assert.deepEqual(createFetchResult(), { updated: false, usedFallback: false, failed: false });
-    assert.deepEqual(createFetchResult({ updated: true }), { updated: true, usedFallback: false, failed: false });
-    assert.deepEqual(createFetchResult({ usedFallback: true, failed: true }), {
-      updated: false,
-      usedFallback: true,
-      failed: true,
-    });
-  });
-});
-
 describe("CurrencyManager キャッシュハイドレーションと取得制御", () => {
   const originalInstance = CurrencyManager.instance;
 
@@ -677,7 +665,7 @@ describe("CurrencyManager キャッシュハイドレーションと取得制御
     });
 
     const fetchResult = await manager.fetchCurrencyData(["sats", "btc"]);
-    assert.deepEqual(fetchResult, { updated: false, usedFallback: false, failed: false });
+    assert.deepEqual(fetchResult, { status: "skipped-no-external" });
     assert.equal(env.getCalls().coingeckoCalls, 0);
   });
 
@@ -703,8 +691,8 @@ describe("CurrencyManager キャッシュハイドレーションと取得制御
 
     deferred.resolve();
     const [r1, r2] = await Promise.all([p1, p2]);
-    assert.deepEqual(r1, { updated: true, usedFallback: false, failed: false });
-    assert.deepEqual(r2, { updated: true, usedFallback: false, failed: false });
+    assert.deepEqual(r1, { status: "fetched" });
+    assert.deepEqual(r2, { status: "fetched" });
     assert.equal(env.getCalls().coingeckoCalls, 1);
   });
 });
@@ -1023,7 +1011,7 @@ describe("起動時の非同期レート取得と Stale-While-Revalidate フロ�
 
     apiDeferred.reject(new Error("Network failure"));
     const result = await mod.getInitialRatesFetchPromise();
-    assert.deepEqual(result, { updated: false, usedFallback: true, failed: true });
+    assert.equal(result.status, "error");
 
     const notification = env.document.getElementById("notification");
     assert.equal(notification.style.visibility, "visible");
@@ -1059,7 +1047,7 @@ describe("起動時の非同期レート取得と Stale-While-Revalidate フロ�
 
     apiDeferred.reject(new Error("Offline"));
     const result = await mod.getInitialRatesFetchPromise();
-    assert.deepEqual(result, { updated: false, usedFallback: false, failed: true });
+    assert.equal(result.status, "error");
 
     assert.deepEqual(env.alerts, ["alerts.fetchErrorNoData"]);
     assert.equal(env.document.getElementById("sats").value, "100");

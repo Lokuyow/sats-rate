@@ -1,16 +1,11 @@
 import { loadJsonFromStorage } from "./storage.js";
 import { showNotification } from "./notification.js";
+import { isRateOutdated } from "./rateFreshness.js";
 
 // CoinGecko API の応答がぶら下がっても初期化が止まらないようにするタイムアウト（ミリ秒）
 const FETCH_TIMEOUT_MS = 10000;
-
 const RATES_STORAGE_KEY = "currencyRatesLS";
 const NON_EXTERNAL_CURRENCIES = new Set(["sats", "btc"]);
-
-// fetchCurrencyData の結果。updated: API から最新レートを取得できた / usedFallback: 取得失敗時に保存済みレートで代替した / failed: 取得に失敗した
-export function createFetchResult({ updated = false, usedFallback = false, failed = false } = {}) {
-  return { updated, usedFallback, failed };
-}
 
 function isValidStoredRates(data) {
   return data !== null && typeof data === "object" && !Array.isArray(data);
@@ -63,21 +58,19 @@ export class CurrencyManager {
   // localStorage に保存済みの過去レートがあれば同期的に反映し、API 取得の要否を返す（Stale-While-Revalidate）
   hydrateCachedRates(selectedCurrencies) {
     const storedData = loadStoredRates();
-    const filteredCurrencies = this.getExternalCurrencies(selectedCurrencies);
+    const externalCurrencies = this.getExternalCurrencies(selectedCurrencies);
+    const hasExternalCurrencies = externalCurrencies.length > 0;
 
     if (storedData) {
       this.updateCurrencyRates(storedData);
       return {
         hasCachedRates: true,
-        needsFetch: filteredCurrencies.length > 0 && this.doesNeedFetchAPI(storedData, filteredCurrencies),
+        needsFetch: hasExternalCurrencies && this.doesNeedFetchAPI(storedData, externalCurrencies),
       };
     }
 
     this.currencyRates = {};
-    return {
-      hasCachedRates: false,
-      needsFetch: filteredCurrencies.length > 0,
-    };
+    return { hasCachedRates: false, needsFetch: hasExternalCurrencies };
   }
 
   // 実行中の取得があれば、その Promise をそのまま返して二重リクエストを防ぐ。
@@ -111,7 +104,7 @@ export class CurrencyManager {
       } else {
         this.currencyRates = {};
       }
-      return createFetchResult();
+      return { status: "skipped-no-external" };
     }
 
     const needFetchAPI = this.doesNeedFetchAPI(storedData, filteredCurrencies);
@@ -122,16 +115,16 @@ export class CurrencyManager {
         this.updateCurrencyRates(currencyData);
         localStorage.setItem(RATES_STORAGE_KEY, JSON.stringify(currencyData));
         this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
-        return createFetchResult({ updated: true });
+        return { status: "fetched" };
       } catch (error) {
         console.error("Error fetching currency data:", error);
-        this.handleFetchError(storedData, filteredCurrencies);
-        return createFetchResult({ usedFallback: Boolean(storedData), failed: true });
+        await this.handleFetchError(storedData, filteredCurrencies);
+        return { status: "error", error };
       }
     } else {
       console.log("Local storage data is up-to-date. Skipping API request.");
       this.updateCurrencyRates(storedData);
-      return createFetchResult();
+      return { status: "cache-hit" };
     }
   }
 
@@ -208,18 +201,27 @@ export class CurrencyManager {
     this.onRatesUpdate?.(this.currencyRates);
   }
 
-  handleFetchError(storedData, requestedCurrencies = []) {
+  async handleFetchError(storedData, requestedCurrencies = []) {
     if (storedData) {
       this.updateCurrencyRates(storedData);
+    }
 
-      let message = window.vanilla_i18n_instance.translate("alerts.fetchErrorWithData");
+    const i18n = window.vanilla_i18n_instance;
+    if (i18n?.ready && !i18n.isReady) {
+      await i18n.ready;
+    }
+
+    if (storedData) {
+      let message = i18n?.translate("alerts.fetchErrorWithData") || "最新価格レートの取得に失敗しました。過去のデータを表示しています。";
 
       // 保存データに無い通貨は金額を表示できないため、その旨もあわせて知らせる
       const missingCurrencies = requestedCurrencies.filter((currency) => !(Number(storedData[currency]) > 0));
       if (missingCurrencies.length > 0) {
-        const missingMessage = window.vanilla_i18n_instance.translate("alerts.fetchErrorMissingRates", {
-          currencies: missingCurrencies.map((currency) => currency.toUpperCase()).join(", "),
-        });
+        const formattedCurrencies = missingCurrencies.map((currency) => currency.toUpperCase()).join(", ");
+        const missingMessage =
+          i18n?.translate("alerts.fetchErrorMissingRates", {
+            currencies: formattedCurrencies,
+          }) || `次の通貨のレートが保存データにないため、金額を表示できません: ${formattedCurrencies}`;
         message = `${message}\n${missingMessage}`;
       }
 
@@ -229,24 +231,21 @@ export class CurrencyManager {
       // 表示位置は金額欄に被らないよう画面上部にする（オーナー要望）
       showNotification(message, undefined, "right", { dismissible: true, position: "top" });
     } else {
-      const message = window.vanilla_i18n_instance.translate("alerts.fetchErrorNoData");
+      const message = i18n?.translate("alerts.fetchErrorNoData") || "価格レートの取得に失敗しました。時間をおいてリロードをして下さい。";
       alert(message);
     }
   }
 
   isDataOutdated(lastUpdatedAt) {
-    if (!Number.isFinite(lastUpdatedAt)) {
-      return true;
-    }
-    const lastUpdatedTimestamp = lastUpdatedAt;
-    const currentTime = Math.floor(Date.now() / 1000);
-    // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
-    return Math.max(0, currentTime - lastUpdatedTimestamp) > 610;
+    return isRateOutdated(lastUpdatedAt);
   }
 
+  // 通貨ごとの入力行を描画し、通貨コード → 入力欄（<input>）の Map を返す
   updateCurrencyInputs(selectedCurrencies) {
     const container = document.querySelector(".currency-inputs-container");
     container.innerHTML = "";
+    const batchFragment = document.createDocumentFragment();
+    const inputElementMap = new Map();
     let renderedRows = 0;
 
     selectedCurrencies.forEach((currency) => {
@@ -255,11 +254,18 @@ export class CurrencyManager {
         return;
       }
 
-      container.appendChild(currencyInputField);
+      const inputElement = currencyInputField.querySelector("input.currency-input");
+      if (inputElement) {
+        inputElementMap.set(currency, inputElement);
+      }
+
+      batchFragment.appendChild(currencyInputField);
       renderedRows += 1;
     });
 
+    container.appendChild(batchFragment);
     container.style.gridTemplateRows = `repeat(${renderedRows}, 1fr)`;
+    return inputElementMap;
   }
 
   createCurrencyInputField(currency) {
@@ -328,9 +334,6 @@ export class CurrencyManager {
     input.type = "text";
     input.id = currency;
     input.setAttribute("aria-label", `Amount of ${currencyDisplay}`);
-    input.addEventListener("input", () => {
-      window.satsRate?.calculateValues(currency);
-    });
     input.inputMode = "decimal";
 
     // 右側のボタン（コピー）
