@@ -1,6 +1,6 @@
 self.__OSATS_SW_MANIFEST = {
   "version": "2.41.0",
-  "revision": "470222673219",
+  "revision": "8133cd0b3ee9",
   "assets": [
     "/assets/css/common.css",
     "/assets/css/currencies.css",
@@ -113,6 +113,7 @@ self.__OSATS_SW_MANIFEST = {
     "/assets/js/posDialogHandlers.js",
     "/assets/js/serviceWorkerManager.js",
     "/assets/js/storage.js",
+    "/assets/js/zapLazyLoader.js",
     "/assets/vanilla-i18n/English.json",
     "/assets/vanilla-i18n/日本語.json",
     "/currencies/index.html",
