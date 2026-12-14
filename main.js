@@ -1,5 +1,6 @@
 import { currencyManager } from "./assets/js/currencyManager.js";
-import { formatCurrency, getLocaleSeparators, parseInput, updateCustomOptions } from "./assets/js/numberUtils.js";
+import { formatCurrency, getLocaleSeparators, parseInput, removeGroupSeparators, updateCustomOptions } from "./assets/js/numberUtils.js";
+import { formatInputElement } from "./assets/js/inputFormatting.js";
 import { loadJsonFromStorage } from "./assets/js/storage.js";
 import { showNotification } from "./assets/js/notification.js";
 import {
@@ -36,7 +37,10 @@ let baseCurrencyValue = {};
 window.baseCurrencyValue = baseCurrencyValue;
 window.selectedLocale = selectedLocale;
 let selectedCurrencies = [];
-let currencyInputFields = [];
+// 通貨コード → 入力欄。毎入力の document.getElementById を避けるためのキャッシュ（Issue #99）
+let currencyInputElementMap = new Map();
+// 現在 last-input-field クラスを付けている入力欄（基準通貨が変わったときだけクラスを付け替える）
+let activeInputElement = null;
 let currentCurrencyValues = {};
 const loadExternalScript = createExternalScriptLoader(document);
 const preconnectOrigin = createOriginPreconnector(document);
@@ -158,10 +162,10 @@ async function handleClipboardButtonAfterLoad(button, event) {
   const currency = button.dataset?.currency;
 
   if (button.id?.startsWith("copy-") && currency) {
-    const inputElement = document.getElementById(currency);
+    const inputElement = getCurrencyInputElement(currency);
     if (inputElement) {
       const separators = getLocaleSeparators(selectedLocale);
-      const sanitizedValue = inputElement.value.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "");
+      const sanitizedValue = removeGroupSeparators(inputElement.value, separators.groupSeparator);
       clipboardShare.copyToClipboard(sanitizedValue, event, "left");
     }
     return;
@@ -224,6 +228,20 @@ function updateBaseCurrencyValue(currency, value) {
   const numericValue = Number.isFinite(value) ? value : 0;
   replaceBaseCurrencyValue({ [currency]: numericValue });
   return numericValue;
+}
+
+// 通貨の入力欄を返す。キャッシュが無い・DOM から外れている場合だけ getElementById で引き直す
+function getCurrencyInputElement(currency) {
+  const cached = currencyInputElementMap.get(currency);
+  if (cached?.isConnected) {
+    return cached;
+  }
+
+  const element = document.getElementById(currency);
+  if (element) {
+    currencyInputElementMap.set(currency, element);
+  }
+  return element;
 }
 
 function updateStoredCurrencyRates(nextRates) {
@@ -296,10 +314,8 @@ async function initializeApp() {
   await currencyManager.fetchCurrencyData(selectedCurrencies);
 
   // UIを更新
-  currencyManager.updateCurrencyInputs(selectedCurrencies);
-
-  // inputs変数を更新
-  currencyInputFields = selectedCurrencies.map((id) => document.getElementById(id));
+  currencyInputElementMap = currencyManager.updateCurrencyInputs(selectedCurrencies);
+  activeInputElement = null;
 
   // その他の初期化処理
   subscribeToServiceWorkerUpdates(({ newVersionAvailable: updateReady, isCheckingForUpdates, isActivatingUpdate }) => {
@@ -454,14 +470,9 @@ function updateUpdateButtonState(isUpdateReady, isBusy = isServiceWorkerUpdateBu
 }
 
 function setupInputFieldEventListeners(element) {
-  element.addEventListener("keyup", handleInputFormatting);
   element.addEventListener("focus", handleFocus);
   element.addEventListener("contextmenu", handleContextMenu);
-  element.addEventListener("paste", handleInputFormatting);
-  // 右クリックメニューからの貼り付けでは keyup が発生せず、paste イベントは
-  // 挿入前に発火するため、貼り付けた内容が整形されない。値の変更後に発火する
-  // input イベントでも整形する（Ctrl+V・タイピング時は従来の経路と冪等に重なる）
-  element.addEventListener("input", handleInputFormatting);
+  element.addEventListener("input", handleCurrencyInput);
   element.addEventListener("keydown", function (event) {
     if (event.key === "Enter") {
       this.blur();
@@ -477,10 +488,7 @@ function updateGlobalCurrencyRates(rates) {
 }
 
 function setupInputFieldsEventListeners() {
-  currencyInputFields.forEach((element) => {
-    if (!element) return; // elementがnullでないことを保証
-    setupInputFieldEventListeners(element);
-  });
+  currencyInputElementMap.forEach((element) => setupInputFieldEventListeners(element));
 }
 
 async function handleOnline() {
@@ -612,15 +620,12 @@ function processGlobalValues(queryParamsBase) {
   }
 }
 
-// キーボードから入力したときの直接入力フィールドの処理
-function handleInputFormatting(event) {
+// 単一の input パイプライン（整形 → 基準値更新 → 他通貨再計算）
+function handleCurrencyInput(event) {
   const inputElement = event.target;
-  addCommasToInput(inputElement);
-
-  // 計算元の通貨とその値を保存
   const currencyId = inputElement.id;
-  const inputValue = parseFloat(parseInput(inputElement.value, selectedLocale)) || 0;
-  updateBaseCurrencyValue(currencyId, inputValue);
+  const inputValue = formatInputElement(inputElement, selectedLocale);
+  calculateValues(currencyId, inputValue);
 }
 
 // 現在の入力値をデフォルト値としてローカルストレージに保存
@@ -628,7 +633,8 @@ function saveCurrentValuesAsDefault(event) {
   const currentValues = {};
 
   if (lastUpdatedField) {
-    const rawValue = document.getElementById(lastUpdatedField).value;
+    const lastUpdatedElement = getCurrencyInputElement(lastUpdatedField);
+    const rawValue = lastUpdatedElement ? lastUpdatedElement.value : "";
     const sanitizedValue = parseInput(rawValue, selectedLocale);
     currentValues[lastUpdatedField] = sanitizedValue;
   }
@@ -641,7 +647,7 @@ function saveCurrentValuesAsDefault(event) {
 }
 
 function getInputValue(id) {
-  const element = document.getElementById(id);
+  const element = getCurrencyInputElement(id);
   return element ? parseInput(element.value, selectedLocale) : 0;
 }
 
@@ -650,7 +656,7 @@ function prepareAndCalculate(baseCurrencyValue) {
   // baseCurrencyValue から最初の通貨コードを取得
   const baseCurrency = Object.keys(baseCurrencyValue)[0];
   const currencyValue = Number(baseCurrencyValue[baseCurrency]) || 0;
-  const currencyInputField = document.getElementById(baseCurrency);
+  const currencyInputField = getCurrencyInputElement(baseCurrency);
 
   if (baseCurrency && currencyInputField) {
     // 通貨値をフォーマット
@@ -682,119 +688,26 @@ function calculateValues(inputField, sourceValue = null) {
 
   // 入力フィールドの更新
   selectedCurrencies.forEach((currency) => {
-    const element = document.getElementById(currency);
+    if (currency === inputField) {
+      return;
+    }
 
-    if (element) {
-      // 直接入力ボックス
-      if (currency === inputField) {
-        // カーソル位置の維持
-        const caretPos = element.selectionStart;
-        element.setSelectionRange(caretPos, caretPos);
-      } else {
-        // 値のフォーマットと更新（レートが無い通貨は 0 と誤認させないよう「—」を表示）
-        const formattedValue =
-          inputValues[currency] === null
-            ? "—"
-            : formatCurrency(inputValues[currency], currency, selectedLocale, true, significantDigits);
-        if (element.value !== formattedValue) {
-          element.value = formattedValue;
-        }
-      }
+    const element = getCurrencyInputElement(currency);
+    if (!element) {
+      return;
+    }
+
+    // 値のフォーマットと更新（レートが無い通貨は 0 と誤認させないよう「—」を表示）
+    const formattedValue =
+      inputValues[currency] === null
+        ? "—"
+        : formatCurrency(inputValues[currency], currency, selectedLocale, true, significantDigits);
+    if (element.value !== formattedValue) {
+      element.value = formattedValue;
     }
   });
 
   changeBackgroundColorFromId(inputField);
-}
-
-// 直接入力時の数値処理
-function addCommasToInput(inputElement) {
-  const originalCaretPos = inputElement.selectionStart;
-  const originalSelectionEnd = inputElement.selectionEnd;
-  const separators = getLocaleSeparators(selectedLocale);
-  const rawValue = inputElement.value;
-  const originalValue = parseInput(inputElement.value, selectedLocale);
-
-  if (originalValue === "") {
-    // 欄が実質的に空（空文字・区切り文字・空白だけ）の場合は空欄を維持する
-    // （"0" を書き戻さない）。計算側は空欄を 0 として扱う。
-    // 一方、解釈できない文字が入っている場合は表示と計算（0扱い）が
-    // 食い違うため、従来どおり "0" に戻す。
-    const contentWithoutSeparators = rawValue.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "").trim();
-    if (contentWithoutSeparators !== "") {
-      inputElement.value = "0";
-      inputElement.selectionStart = 1;
-      inputElement.selectionEnd = 1;
-    }
-    return;
-  }
-
-  let preSeparatorCount = (inputElement.value.slice(0, originalCaretPos).match(new RegExp(`\\${separators.groupSeparator}`, "g")) || []).length;
-
-  let formattedValue;
-  // 整数部が空の場合、整形で先頭に "0" が補われる（"." → "0."）。
-  // その 1 文字分、カーソル位置も後ろへずらす必要がある。
-  let leadingZeroAdded = false;
-  if (originalValue.endsWith(".") || (originalValue.includes(".") && originalCaretPos > originalValue.indexOf("."))) {
-    const parts = originalValue.split(".");
-    const integerPart = parts[0];
-    leadingZeroAdded = integerPart === "";
-    // 整数部が空（小数点から入力を始めた場合）は 0 として整形する（NaN 表示を防ぐ）
-    formattedValue = new Intl.NumberFormat(selectedLocale, { numberingSystem: "latn" }).format(parseFloat(integerPart) || 0);
-
-    if (parts[1] !== undefined) {
-      formattedValue += separators.decimalSeparator + parts[1];
-    } else if (originalValue.endsWith(".")) {
-      formattedValue += separators.decimalSeparator;
-    }
-  } else if (originalValue.includes(".")) {
-    // 編集中（カーソルが小数点より前）は小数部を文字列のまま保持する。
-    // formatCurrency は maximumFractionDigits で小数部を丸めるため使わない。
-    const parts = originalValue.split(".");
-    const integerPart = parts[0];
-    leadingZeroAdded = integerPart === "";
-    formattedValue = new Intl.NumberFormat(selectedLocale, { numberingSystem: "latn" }).format(parseFloat(integerPart) || 0);
-    formattedValue += separators.decimalSeparator + parts[1];
-  } else {
-    const currencyId = inputElement.id;
-    formattedValue = formatCurrency(originalValue, currencyId, selectedLocale, false);
-  }
-
-  let postSeparatorCount = (formattedValue.slice(0, originalCaretPos).match(new RegExp(`\\${separators.groupSeparator}`, "g")) || []).length;
-  let diffSeparatorCount = postSeparatorCount - preSeparatorCount;
-
-  if (inputElement.value !== formattedValue) {
-    inputElement.value = formattedValue;
-
-    if (originalCaretPos === 0 && originalSelectionEnd === originalValue.length) {
-      inputElement.selectionStart = 0;
-      inputElement.selectionEnd = formattedValue.length;
-      return;
-    }
-
-    // 指数表記の展開など、区切り文字の増減では説明できない書き換えが起きたときは、
-    // 元のキャレット位置が新しい値に対応しなくなるため、キャレットを末尾に置く
-    // （例: "1e-8" を貼り付けると "0.00000001" になり、元の位置 4 のままだと途中に入る）
-    const rawLengthWithoutSeparators = rawValue.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "").length;
-    if (rawLengthWithoutSeparators !== originalValue.length) {
-      inputElement.selectionStart = formattedValue.length;
-      inputElement.selectionEnd = formattedValue.length;
-      return;
-    }
-
-    let newCaretPos = originalCaretPos + diffSeparatorCount;
-
-    // 先頭に "0" を補った場合、小数点より後ろにあったカーソルは補った 1 文字分ずらす。
-    // ずらさないと "." → "0." でカーソルが小数点の手前に残り、続けて "5" を打つと "5." になる。
-    if (leadingZeroAdded && originalCaretPos > originalValue.indexOf(".")) {
-      newCaretPos += 1;
-    }
-
-    if (newCaretPos < 0) newCaretPos = 0;
-    if (newCaretPos > formattedValue.length) newCaretPos = formattedValue.length;
-
-    inputElement.selectionStart = newCaretPos;
-    inputElement.selectionEnd = newCaretPos;
-  }
 }
 
 // 有効桁数を算出する
@@ -962,10 +875,18 @@ function isMobileDevice() {
 
 //計算元の入力ボックスの色を変更
 function changeBackgroundColorFromId(id) {
-  currencyInputFields.forEach((input) => input.classList.remove("last-input-field"));
+  const targetInput = getCurrencyInputElement(id);
+  if (!targetInput) {
+    return;
+  }
 
-  const targetInput = document.getElementById(id);
+  if (activeInputElement === targetInput) {
+    return;
+  }
+
+  activeInputElement?.classList.remove("last-input-field");
   targetInput.classList.add("last-input-field");
+  activeInputElement = targetInput;
 }
 
 function setupLazyLoadedClipboardHandlers() {
@@ -1005,11 +926,12 @@ function setupLazyLoadedClipboardHandlers() {
 async function pasteFromClipboardToInput(currency) {
   const clipboardShare = await getClipboardShareModule();
   const clipboardData = await clipboardShare.readFromClipboard();
-  const inputElement = document.getElementById(currency);
+  const inputElement = getCurrencyInputElement(currency);
+  if (!inputElement) {
+    return;
+  }
   inputElement.value = clipboardData;
-  lastUpdatedField = currency;
-  handleInputFormatting({ target: inputElement });
-  calculateValues(currency);
+  handleCurrencyInput({ target: inputElement });
 }
 
 // Web Share API イベントハンドラー（clipboardShare.jsのラッパー）

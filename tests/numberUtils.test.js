@@ -12,6 +12,9 @@ import {
   parseInput,
   formatCurrency,
   updateCustomOptions,
+  removeGroupSeparators,
+  countGroupSeparators,
+  getNumberFormatter,
 } from "../assets/js/numberUtils.js";
 
 describe("getLocaleSeparators", () => {
@@ -138,10 +141,99 @@ describe("parseInput", () => {
     assert.equal(parseInput("-100", "en-US"), "");
   });
 
+  // Issue #99 で修正: 2 つ目以降の小数点が残り、整形時にその後ろの数字が消えていた。
+  // 最初の小数点だけを残す（小数点記号が "," の de-DE と同じ挙動）。
+  test("小数点が複数ある場合は最初の 1 つだけを残す（en-US）", () => {
+    assert.equal(parseInput("1.2.3", "en-US"), "1.23");
+    assert.equal(parseInput("1..23", "en-US"), "1.23");
+    assert.equal(parseInput("..", "en-US"), ".");
+  });
+
+  test("小数点記号が複数ある場合は最初の 1 つだけを残す（de-DE）", () => {
+    assert.equal(parseInput("1,2,3", "de-DE"), "1.23");
+  });
+
+  test("区切り文字・空白だけの入力は空文字になる", () => {
+    assert.equal(parseInput(",", "en-US"), "");
+    assert.equal(parseInput(" ", "en-US"), "");
+    assert.equal(parseInput("\u202F", "fr-FR"), "");
+  });
+
+  test("ノーブレークスペースの桁区切りを除去する（fr-FR / pt-PT）", () => {
+    assert.equal(parseInput("1\u202F000,5", "fr-FR"), "1000.5");
+    assert.equal(parseInput("1\u00A0000,5", "pt-PT"), "1000.5");
+  });
+
+  test("指数表記の大文字 E と小数の仮数も展開する", () => {
+    assert.equal(parseInput("1.5E3", "en-US"), "1500");
+    assert.equal(parseInput(".5e-2", "en-US"), "0.005");
+  });
+
+  test("解釈できない指数表記は無効として空文字を返す", () => {
+    assert.equal(parseInput("1e", "en-US"), "");
+    assert.equal(parseInput("e5", "en-US"), "");
+    assert.equal(parseInput("+5", "en-US"), "");
+  });
+
   // Issue #9（ロケールと逆の小数点記号を小数として解釈する）は「設計上の
   // 割り切り」としてクローズされ、対応 PR #24 も未マージでクローズされた
   // ため、そのテスト2件は削除した。入力は表示ロケールの形式に厳密に従って
   // 解釈する（桁区切り記号は除去され、小数点はロケールの記号のみ）のが仕様。
+});
+
+describe("removeGroupSeparators / countGroupSeparators", () => {
+  test("桁区切りを取り除き、個数を数える", () => {
+    assert.equal(removeGroupSeparators("1,234,567", ","), "1234567");
+    assert.equal(countGroupSeparators("1,234,567", ","), 2);
+  });
+
+  test("正規表現の特殊文字（.）も文字どおりに扱う", () => {
+    assert.equal(removeGroupSeparators("1.234.567,5", "."), "1234567,5");
+    assert.equal(countGroupSeparators("1.234.567,5", "."), 2);
+  });
+
+  test("区切り文字が空の場合は何も除去せず、個数は 0", () => {
+    assert.equal(removeGroupSeparators("1,234", ""), "1,234");
+    assert.equal(countGroupSeparators("1,234", ""), 0);
+  });
+});
+
+// Issue #99 で修正: 桁区切り文字が空のロケールでは new RegExp("\\", "g") を組み立てて
+// SyntaxError になっていた。formatToParts が group を返さないロケールを模して確認する。
+describe("桁区切り文字が空のロケール", () => {
+  const locale = "en-x-nogroup";
+  const originalFormatToParts = Intl.NumberFormat.prototype.formatToParts;
+  Intl.NumberFormat.prototype.formatToParts = function (...args) {
+    return originalFormatToParts.apply(this, args).filter((part) => part.type !== "group");
+  };
+  try {
+    getLocaleSeparators(locale); // 区切り文字が空の結果をキャッシュさせる
+  } finally {
+    Intl.NumberFormat.prototype.formatToParts = originalFormatToParts;
+  }
+
+  test("getLocaleSeparators は空の桁区切りを返す", () => {
+    assert.deepEqual(getLocaleSeparators(locale), { groupSeparator: "", decimalSeparator: "." });
+  });
+
+  test("parseInput が例外を投げずに数値を解釈する", () => {
+    assert.equal(parseInput("1000.5", locale), "1000.5");
+    assert.equal(parseInput("", locale), "");
+  });
+});
+
+describe("getNumberFormatter", () => {
+  test("アラビア語圏などのロケールでもラテン数字で整形する", () => {
+    assert.equal(getNumberFormatter("ar-EG").format(1234.5), "1,234.5");
+  });
+
+  test("小数桁数を指定しないときは Intl の既定（最大 3 桁）で整形する", () => {
+    assert.equal(getNumberFormatter("en-US").format(1.23456), "1.235");
+  });
+
+  test("小数桁数の指定を反映する", () => {
+    assert.equal(getNumberFormatter("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(1), "1.00");
+  });
 });
 
 describe("formatCurrency", () => {
@@ -161,6 +253,34 @@ describe("formatCurrency", () => {
 
   test("ロケールに応じた区切りで整形する（ja-JP）", () => {
     assert.equal(formatCurrency(1500.5, "btc", "ja-JP"), "1,500.5");
+  });
+
+  test("数値に解釈できない値は undefined を返す", () => {
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      assert.equal(formatCurrency("abc", "sats", "en-US"), undefined);
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  test("有効桁数を指定すると丸めてから整形する", () => {
+    assert.equal(formatCurrency(123456789, "sats", "en-US", true, 3), "123,000,000");
+  });
+
+  test("0 は \"0\" に整形する", () => {
+    assert.equal(formatCurrency(0, "sats", "en-US"), "0");
+    assert.equal(formatCurrency(0, "btc", "en-US"), "0");
+  });
+
+  test("-0 も \"-0\" ではなく \"0\" に整形する", () => {
+    assert.equal(formatCurrency(-0, "btc", "en-US"), "0");
+    assert.equal(formatCurrency(-0, "btc", "en-US", true, 8), "0");
+  });
+
+  test("ロケールにかかわらずラテン数字で整形する", () => {
+    assert.equal(formatCurrency(1234, "sats", "ar-EG"), "1,234");
   });
 
   test("文字列の数値も整形できる", () => {

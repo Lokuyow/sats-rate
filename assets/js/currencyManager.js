@@ -205,9 +205,12 @@ export class CurrencyManager {
     return Math.max(0, currentTime - lastUpdatedTimestamp) > 610;
   }
 
+  // 通貨ごとの入力行を描画し、通貨コード → 入力欄（<input>）の Map を返す
   updateCurrencyInputs(selectedCurrencies) {
     const container = document.querySelector(".currency-inputs-container");
     container.innerHTML = "";
+    const batchFragment = document.createDocumentFragment();
+    const inputElementMap = new Map();
     let renderedRows = 0;
 
     selectedCurrencies.forEach((currency) => {
@@ -216,11 +219,18 @@ export class CurrencyManager {
         return;
       }
 
-      container.appendChild(currencyInputField);
+      const inputElement = currencyInputField.querySelector("input.currency-input");
+      if (inputElement) {
+        inputElementMap.set(currency, inputElement);
+      }
+
+      batchFragment.appendChild(currencyInputField);
       renderedRows += 1;
     });
 
+    container.appendChild(batchFragment);
     container.style.gridTemplateRows = `repeat(${renderedRows}, 1fr)`;
+    return inputElementMap;
   }
 
   createCurrencyInputField(currency) {
@@ -289,9 +299,6 @@ export class CurrencyManager {
     input.type = "text";
     input.id = currency;
     input.setAttribute("aria-label", `Amount of ${currencyDisplay}`);
-    input.addEventListener("input", () => {
-      window.satsRate?.calculateValues(currency);
-    });
     input.inputMode = "decimal";
 
     // 右側のボタン（コピー）
