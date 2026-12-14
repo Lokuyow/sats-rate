@@ -346,7 +346,7 @@ describe("message", () => {
     }
   });
 
-  test("CHECK_UPDATE_STATUS: waiting があれば NEW_VERSION_INSTALLED、無ければ NO_UPDATE_FOUND", () => {
+  test("CHECK_UPDATE_STATUS（クライアントから送られない旧メッセージ）には応答しない", () => {
     const sw = loadServiceWorker({ manifest: MANIFEST });
     const posted = [];
     const source = { postMessage: (message) => posted.push({ ...message }) };
@@ -354,20 +354,8 @@ describe("message", () => {
     sw.dispatchMessage({ data: "CHECK_UPDATE_STATUS", source });
     sw.registration.waiting = {};
     sw.dispatchMessage({ data: "CHECK_UPDATE_STATUS", source });
-    assert.deepEqual(posted, [{ type: "NO_UPDATE_FOUND" }, { type: "NEW_VERSION_INSTALLED" }]);
-  });
-
-  test("CHECK_UPDATE_STATUS: installing 中なら installed への遷移時に通知する", () => {
-    const sw = loadServiceWorker({ manifest: MANIFEST });
-    const posted = [];
-    const handlers = [];
-    const worker = { state: "installing", addEventListener: (_type, handler) => handlers.push(handler) };
-    sw.registration.installing = worker;
-    sw.dispatchMessage({ data: "CHECK_UPDATE_STATUS", source: { postMessage: (message) => posted.push({ ...message }) } });
     assert.deepEqual(posted, []);
-    worker.state = "installed";
-    handlers.forEach((handler) => handler());
-    assert.deepEqual(posted, [{ type: "NEW_VERSION_INSTALLED" }]);
+    assert.equal(sw.state.skipWaitingCalls, 0);
   });
 
   test("無関係なメッセージでは何もしない", () => {
