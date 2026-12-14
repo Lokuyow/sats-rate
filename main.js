@@ -3,6 +3,7 @@ import { formatCurrency, getLocaleSeparators, parseInput, updateCustomOptions } 
 import { formatInputElement } from "./assets/js/inputFormatting.js";
 import {
   createRateUpdateController,
+  hasExternalCurrencies,
   isValidTimestamp,
   loadAutoUpdateEnabled,
   saveAutoUpdateEnabled,
@@ -71,6 +72,14 @@ const DEFAULT_SELECTED_CURRENCIES = ["sats", "btc", "jpy", "usd", "eur"];
 const RESERVED_QUERY_PARAMS = new Set(["d", "currencies", "ts", "img_id", "lang"]);
 let isServiceWorkerUpdateReady = false;
 let isServiceWorkerUpdateBusy = false;
+// 起動時のバックグラウンド取得（Stale-While-Revalidate, Issue #96）の状態
+// - hasUserEditedSinceInit: 応答到着前にユーザーが金額を編集したか（編集済みなら初期値で上書きしない）
+// - startupBaseCurrencyValue: 起動時に決まった基準通貨と金額。応答到着時はこの値で再計算し、
+//   URL クエリ等で渡された元の精度を保つ（入力欄の丸め表示から逆算しない）
+// - initialRatesFetchPromise: 取得完了を待つための Promise（テスト・呼び出し側向け）
+let hasUserEditedSinceInit = false;
+let startupBaseCurrencyValue = {};
+let initialRatesFetchPromise = null;
 
 // 自動更新モードフラグ（初期値はローカルストレージから取得、未設定の場合はtrue）
 let autoUpdateEnabled = loadAutoUpdateEnabled(loadJsonFromStorage);
@@ -255,7 +264,13 @@ function buildCalculatedValues(inputField, inputValue) {
   return nextValues;
 }
 
-async function initializeApp() {
+export async function initializeApp() {
+  hasUserEditedSinceInit = false;
+  startupBaseCurrencyValue = {};
+  lastUpdatedTimestamp = null;
+  initialRatesFetchPromise = null;
+  updateStoredCurrencyRates({});
+
   // 静的HTML上の Zap ボタンは通貨レート取得を待たずに即時操作可能にする
   setupLazyLoadedZapHandlers();
 
@@ -266,8 +281,10 @@ async function initializeApp() {
   await currencyManager.loadCurrencies();
 
   initializeGlobalValues();
+  startupBaseCurrencyValue = { ...baseCurrencyValue };
 
-  const initialFetchResult = await currencyManager.fetchCurrencyData(selectedCurrencies);
+  // ローカルストレージに過去レートがあれば即座に反映し、API 取得要否だけを判定する（Stale-While-Revalidate）
+  const { needsFetch } = currencyManager.hydrateCachedRates(selectedCurrencies);
 
   // UIを更新
   currencyInputElementMap = currencyManager.updateCurrencyInputs(selectedCurrencies);
@@ -292,14 +309,72 @@ async function initializeApp() {
     });
   setupEventListeners();
   updateLightningUiPlaceholder();
-  checkAndUpdateElements({ allowAutoUpdate: initialFetchResult?.status !== "error" });
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("languageChange", updateLightningUiPlaceholder);
   setupThemeToggle();
   setupLazyLoadedPosDialogHandlers();
 
-  // 計算
+  // キャッシュ値（未取得時は sats⇄BTC のみ）で即座に初期計算・表示
   prepareAndCalculate(baseCurrencyValue);
+  checkAndUpdateElements({ allowAutoUpdate: false });
+
+  // 必要な場合のみ裏側で最新レートを取得し、UI 操作をブロックしない
+  initialRatesFetchPromise = needsFetch
+    ? fetchRatesInBackgroundOnStartup()
+    : Promise.resolve({ status: hasExternalCurrencies(selectedCurrencies) ? "cache-hit" : "skipped-no-external" });
+}
+
+export function getInitialRatesFetchPromise() {
+  return initialRatesFetchPromise;
+}
+
+function setUpdatePricesBusyState(isBusy) {
+  const updatePricesElement = document.getElementById("update-prices");
+  if (!updatePricesElement) {
+    return;
+  }
+
+  updatePricesElement.classList.toggle("updating", isBusy);
+  const svg = updatePricesElement.querySelector("svg");
+  if (svg) {
+    svg.classList.toggle("rotated", isBusy);
+  }
+}
+
+// ユーザーが金額を編集した（入力・貼り付け・基準通貨の切替）ことを記録する
+function markUserEdited() {
+  hasUserEditedSinceInit = true;
+}
+
+// 起動時の取得完了後の再計算。応答前に編集されていればその入力を優先し、
+// 未編集なら起動時の基準値（URL クエリ等の元の精度を保持）で再計算する
+function recalculateAfterStartupFetch() {
+  if (hasUserEditedSinceInit) {
+    if (lastUpdatedField) {
+      calculateValues(lastUpdatedField);
+    }
+    return;
+  }
+
+  prepareAndCalculate(startupBaseCurrencyValue);
+}
+
+async function fetchRatesInBackgroundOnStartup() {
+  setUpdatePricesBusyState(true);
+  let result;
+  try {
+    result = await currencyManager.fetchCurrencyData(selectedCurrencies);
+    recalculateAfterStartupFetch();
+    return result;
+  } catch (error) {
+    console.error("An error occurred while fetching currency data in background:", error);
+    result = { status: "error", error };
+    return result;
+  } finally {
+    setUpdatePricesBusyState(false);
+    // 取得失敗時は即時の自動再取得を抑止し、再試行ループを起こさない（起動時に await していた従来と同じ判定）
+    checkAndUpdateElements({ allowAutoUpdate: result?.status !== "error" });
+  }
 }
 
 function setupEventListeners() {
@@ -581,6 +656,7 @@ function processGlobalValues(queryParamsBase) {
 
 // 単一の input パイプライン（整形 → 基準値更新 → 他通貨再計算）
 function handleCurrencyInput(event) {
+  markUserEdited();
   const inputElement = event.target;
   const currencyId = inputElement.id;
   const inputValue = formatInputElement(inputElement, selectedLocale);
@@ -621,14 +697,22 @@ function prepareAndCalculate(baseCurrencyValue) {
     // 通貨値をフォーマット
     const formattedValue = formatCurrency(currencyValue, baseCurrency, selectedLocale, true);
 
-    // 通貨の入力フィールドにフォーマットされた値を設定
-    currencyInputField.value = formattedValue;
+    // 通貨の入力フィールドにフォーマットされた値を設定（非同期のレート反映時に不要な書き換えをしない）
+    if (currencyInputField.value !== formattedValue) {
+      currencyInputField.value = formattedValue;
+    }
 
     // calculateValues 関数を呼び出して計算を実行
     calculateValues(baseCurrency, currencyValue);
   } else {
     console.error("Base currency is not valid or element does not exist.");
   }
+}
+
+// index.html のインライン属性から呼ばれる、ユーザー操作起点の再計算
+function handleUserCurrencyInput(inputField, sourceValue = null) {
+  markUserEdited();
+  calculateValues(inputField, sourceValue);
 }
 
 // 計算
@@ -984,7 +1068,7 @@ function setupLazyLoadedPosDialogHandlers() {
 
 // index.htmlで使用する関数をグローバルスコープで使用できるようにwindowに追加する
 window.satsRate = {
-  calculateValues,
+  calculateValues: handleUserCurrencyInput,
 };
 
 export { updateLightningUiPlaceholder, getTranslatedUpdateButtonText, updateUpdateButtonState };

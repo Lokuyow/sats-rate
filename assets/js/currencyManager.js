@@ -4,6 +4,18 @@ import { isRateOutdated } from "./rateFreshness.js";
 
 // CoinGecko API の応答がぶら下がっても初期化が止まらないようにするタイムアウト（ミリ秒）
 const FETCH_TIMEOUT_MS = 10000;
+const RATES_STORAGE_KEY = "currencyRatesLS";
+const NON_EXTERNAL_CURRENCIES = new Set(["sats", "btc"]);
+
+function isValidStoredRates(data) {
+  return data !== null && typeof data === "object" && !Array.isArray(data);
+}
+
+// 保存済みレートを読み出す。壊れたデータ（配列・プリミティブ）は「保存なし」として扱う
+function loadStoredRates() {
+  const storedData = loadJsonFromStorage(RATES_STORAGE_KEY, null);
+  return isValidStoredRates(storedData) ? storedData : null;
+}
 
 export class CurrencyManager {
   #inFlightFetchCurrencyData = null;
@@ -39,6 +51,28 @@ export class CurrencyManager {
     this.onRatesUpdate = callback;
   }
 
+  getExternalCurrencies(selectedCurrencies) {
+    return selectedCurrencies.filter((currency) => !NON_EXTERNAL_CURRENCIES.has(currency));
+  }
+
+  // localStorage に保存済みの過去レートがあれば同期的に反映し、API 取得の要否を返す（Stale-While-Revalidate）
+  hydrateCachedRates(selectedCurrencies) {
+    const storedData = loadStoredRates();
+    const externalCurrencies = this.getExternalCurrencies(selectedCurrencies);
+    const hasExternalCurrencies = externalCurrencies.length > 0;
+
+    if (storedData) {
+      this.updateCurrencyRates(storedData);
+      return {
+        hasCachedRates: true,
+        needsFetch: hasExternalCurrencies && this.doesNeedFetchAPI(storedData, externalCurrencies),
+      };
+    }
+
+    this.currencyRates = {};
+    return { hasCachedRates: false, needsFetch: hasExternalCurrencies };
+  }
+
   // 実行中の取得があれば、その Promise をそのまま返して二重リクエストを防ぐ。
   // 呼び出し元は3か所（初期化・オンライン復帰・手動／自動更新）とも同じ
   // selectedCurrencies を渡すため、重なった呼び出しの引数が異なることはない。
@@ -60,8 +94,8 @@ export class CurrencyManager {
   }
 
   async #performFetchCurrencyData(selectedCurrencies) {
-    const storedData = loadJsonFromStorage("currencyRatesLS", null);
-    const filteredCurrencies = selectedCurrencies.filter((currency) => currency !== "sats" && currency !== "btc");
+    const storedData = loadStoredRates();
+    const filteredCurrencies = this.getExternalCurrencies(selectedCurrencies);
 
     // sats / btc のみ表示の場合は外部レートが不要なため、APIを呼ばずに完了する
     if (filteredCurrencies.length === 0) {
@@ -79,7 +113,7 @@ export class CurrencyManager {
       try {
         const currencyData = await this.fetchDataFromAPI(filteredCurrencies);
         this.updateCurrencyRates(currencyData);
-        localStorage.setItem("currencyRatesLS", JSON.stringify(currencyData));
+        localStorage.setItem(RATES_STORAGE_KEY, JSON.stringify(currencyData));
         this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
         return { status: "fetched" };
       } catch (error) {
