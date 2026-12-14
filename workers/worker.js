@@ -87,24 +87,13 @@ async function computeSha256Hex(uint8arr) {
         .join('');
 }
 
-// HTMLエスケープ（XSS対策）
-function escapeHtml(text) {
-    if (!text) return '';
-    return String(text)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-}
-
-// テキストの長さとパターンを検証
+// テキストの長さを正規化・切り詰め
+// HTMLRewriter の setAttribute / setInnerContent（デフォルト html: false）が
+// 自動で HTML エスケープを行うため、ここで HTML エスケープすると二重エスケープになる
 function sanitizeText(text, maxLength = MAX_TEXT_LENGTH) {
     if (!text) return '';
     const str = String(text).trim();
-    // 長さ制限
-    const truncated = str.length > maxLength ? str.substring(0, maxLength) : str;
-    return escapeHtml(truncated);
+    return str.length > maxLength ? str.substring(0, maxLength) : str;
 }
 
 // PNGファイルの検証（マジックバイト）
@@ -133,12 +122,12 @@ function isAllowedOrigin(origin) {
 // メインハンドラー
 // -----------------------------------------------------
 export default {
-    async fetch(request, env) {
-        return handleRequest(request, env);
+    async fetch(request, env, ctx) {
+        return handleRequest(request, env, ctx);
     }
 };
 
-async function handleRequest(request, env) {
+async function handleRequest(request, env, ctx) {
     const url = new URL(request.url);
     const { pathname } = url;
     const origin = request.headers.get('origin');
@@ -156,7 +145,7 @@ async function handleRequest(request, env) {
     // OGP画像配信
     // /og-image または /og-image/<uuid>.png を受け付ける
     if (pathname.startsWith("/og-image")) {
-        return handleOgImage(url, env, request);
+        return handleOgImage(url, env, request, ctx);
     }
 
     // 静的アセット（画像、CSS、JS、フォントなど）はそのままパススルー
@@ -173,16 +162,21 @@ async function handleRequest(request, env) {
         return originRes;
     }
 
-    // 旧式クエリ（カンマ区切り）は静的PNGを使用
-    let imgId = isLegacyQuery(url.searchParams) ? null : url.searchParams.get('img_id');
-    // img_idの検証 - 無効な場合はnullにフォールバック
-    if (imgId && !isValidUuid(imgId)) {
-        console.warn('[handleRequest] Invalid img_id format, using static OGP');
-        imgId = null;
-    }
     // サブページは固有の title / OGP を保持するため、書き換えはトップページのみ
     if (!isTopPagePath(pathname)) {
         return originRes;
+    }
+
+    // クエリが空なら動的パラメータは存在しないため、静的OGPを使用
+    let imgId = null;
+    if (url.search) {
+        // 旧式クエリ（カンマ区切り）は静的PNGを使用
+        imgId = isLegacyQuery(url.searchParams) ? null : url.searchParams.get('img_id');
+        // img_idの検証 - 無効な場合はnullにフォールバック
+        if (imgId && !isValidUuid(imgId)) {
+            console.warn('[handleRequest] Invalid img_id format, using static OGP');
+            imgId = null;
+        }
     }
     return rewriteOgpMeta(originRes, url, imgId);
 }
@@ -276,7 +270,7 @@ async function extractFileFromFormData(request) {
 
 async function findExistingImageByHash(env, hash) {
     const mappingKey = `hashes/${hash}.json`;
-    const existingMapping = await env.OGP_IMAGES.get(mappingKey);
+    const existingMapping = await env.OGP_IMAGES.head(mappingKey);
     return existingMapping?.customMetadata?.img_id || null;
 }
 
@@ -310,9 +304,65 @@ async function saveImageToR2(env, bytes, hash) {
 }
 
 // -----------------------------------------------------
+// エッジキャッシュ ヘルパー
+// -----------------------------------------------------
+function getDefaultCache() {
+    return typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+}
+
+async function matchCache(cache, cacheKey) {
+    try {
+        return await cache.match(cacheKey);
+    } catch (error) {
+        console.warn('[cache] match failed:', error);
+        return undefined;
+    }
+}
+
+function putInCache(cache, cacheKey, response, ctx) {
+    const putPromise = Promise.resolve()
+        .then(() => cache.put(cacheKey, response))
+        .catch((error) => {
+            console.warn('[cache] put failed:', error);
+        });
+
+    if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(putPromise);
+    }
+}
+
+function toHeadResponse(response, ctx) {
+    if (response.body && typeof response.body.cancel === 'function') {
+        const cancelPromise = response.body.cancel().catch(() => {});
+        if (ctx && typeof ctx.waitUntil === 'function') {
+            ctx.waitUntil(cancelPromise);
+        }
+    }
+    return new Response(null, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: new Headers(response.headers)
+    });
+}
+
+function buildOgImageHeaders(imgId, size) {
+    const headers = {
+        "Content-Type": "image/png",
+        // Long cache + immutable for content-addressed images
+        "Cache-Control": `public, max-age=${CACHE_MAX_AGE}, immutable`,
+        "X-Content-Type-Options": "nosniff",
+        "X-Image-Id": imgId
+    };
+    if (typeof size === 'number' && Number.isFinite(size) && size >= 0) {
+        headers["Content-Length"] = String(size);
+    }
+    return headers;
+}
+
+// -----------------------------------------------------
 // OGP画像配信
 // -----------------------------------------------------
-async function handleOgImage(url, env, request) {
+async function handleOgImage(url, env, request, ctx) {
     // img_id はクエリパラメータまたはパス (/og-image/<uuid>.png) から取得可能
     let imgId = url.searchParams.get('img_id');
     if (!imgId) {
@@ -324,61 +374,117 @@ async function handleOgImage(url, env, request) {
 
     // img_idがない、または無効な形式の場合は静的OGPを直接返す（Twitterbotはリダイレクトを追跡しないため）
     if (!imgId || !isValidUuid(imgId)) {
-        return fetchStaticOgp(url.origin, request, lang);
+        return fetchStaticOgp(url.origin, request, lang, ctx);
+    }
+
+    const isGet = request.method === 'GET';
+    const isHead = request.method === 'HEAD';
+    const cache = (isGet || isHead) ? getDefaultCache() : null;
+    // GET と HEAD、およびクエリ形式・パス形式の揺れを単一のキャッシュキーへ正規化
+    const cacheKey = cache ? new Request(`${url.origin}/og-image/${imgId}.png`, { method: 'GET' }) : null;
+
+    if (cache && cacheKey) {
+        const cached = await matchCache(cache, cacheKey);
+        if (cached) {
+            return isHead ? toHeadResponse(cached, ctx) : cached;
+        }
     }
 
     try {
         const key = `${imgId}.png`;
-        const object = await env.OGP_IMAGES.get(key);
 
+        // HEAD リクエスト時は本体を読み出さずメタデータのみ取得し、GET キャッシュは汚染しない
+        if (isHead) {
+            const object = await env.OGP_IMAGES.head(key);
+            if (!object) {
+                return fetchStaticOgp(url.origin, request, lang, ctx);
+            }
+            return new Response(null, {
+                headers: buildOgImageHeaders(imgId, object.size)
+            });
+        }
+
+        const object = await env.OGP_IMAGES.get(key);
         if (!object) {
-            return fetchStaticOgp(url.origin, request, lang);
+            return fetchStaticOgp(url.origin, request, lang, ctx);
         }
 
         // TTLはR2のライフサイクルに任せる（期限切れオブジェクトはR2側で自動削除され、存在しない場合は上で静的OGPを返す）
-
-        return new Response(object.body, {
-            headers: {
-                "Content-Type": "image/png",
-                // Long cache + immutable for content-addressed images
-                "Cache-Control": `public, max-age=${CACHE_MAX_AGE}, immutable`,
-                "X-Content-Type-Options": "nosniff",
-                "X-Image-Id": imgId
-            }
+        const response = new Response(object.body, {
+            headers: buildOgImageHeaders(imgId, object.size)
         });
+
+        if (isGet && cache && cacheKey) {
+            putInCache(cache, cacheKey, response.clone(), ctx);
+        }
+
+        return response;
     } catch (error) {
         console.error('[handleOgImage] Error:', error);
-        return fetchStaticOgp(url.origin, request, lang);
+        return fetchStaticOgp(url.origin, request, lang, ctx);
     }
 }
 
 // 静的OGP画像を直接フェッチして返す（リダイレクトではなく、Twitterbot対応）
-async function fetchStaticOgp(origin, request, lang = '') {
+async function fetchStaticOgp(origin, request, lang = '', ctx = null) {
     const ogpPath = lang === 'en' ? STATIC_OGP_PATH_EN : STATIC_OGP_PATH;
+    const staticUrl = `${origin}${ogpPath}`;
+    const isGet = request.method === 'GET';
+    const isHead = request.method === 'HEAD';
+    const cache = (isGet || isHead) ? getDefaultCache() : null;
+    const cacheKey = cache ? new Request(staticUrl, { method: 'GET' }) : null;
+
+    if (cache && cacheKey) {
+        const cached = await matchCache(cache, cacheKey);
+        if (cached) {
+            return isHead ? toHeadResponse(cached, ctx) : cached;
+        }
+    }
+
     try {
-        const staticUrl = `${origin}${ogpPath}`;
         const response = await fetch(staticUrl, {
+            method: isHead ? 'HEAD' : 'GET',
             headers: {
                 'User-Agent': request.headers.get('User-Agent') || ''
             }
         });
 
         if (!response.ok) {
-            // フェッチに失敗した場合のみリダイレクトにフォールバック
-            return Response.redirect(`${origin}${ogpPath}`, 302);
+            // フェッチに失敗した場合のみリダイレクトにフォールバック（リダイレクトはキャッシュしない）
+            return Response.redirect(staticUrl, 302);
+        }
+
+        const headers = {
+            "Content-Type": "image/png",
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff"
+        };
+        const contentLength = response.headers.get('content-length');
+        if (contentLength) {
+            headers["Content-Length"] = contentLength;
+        }
+
+        if (isHead) {
+            if (response.body && typeof response.body.cancel === 'function') {
+                const cancelPromise = response.body.cancel().catch(() => {});
+                if (ctx && typeof ctx.waitUntil === 'function') {
+                    ctx.waitUntil(cancelPromise);
+                }
+            }
+            return new Response(null, { headers });
         }
 
         // 画像を直接返す（リダイレクトなし）
-        return new Response(response.body, {
-            headers: {
-                "Content-Type": "image/png",
-                "Cache-Control": "public, max-age=86400",
-                "X-Content-Type-Options": "nosniff"
-            }
-        });
+        const staticResponse = new Response(response.body, { headers });
+
+        if (isGet && cache && cacheKey) {
+            putInCache(cache, cacheKey, staticResponse.clone(), ctx);
+        }
+
+        return staticResponse;
     } catch (error) {
         console.error('[fetchStaticOgp] Error:', error);
-        return Response.redirect(`${origin}${ogpPath}`, 302);
+        return Response.redirect(staticUrl, 302);
     }
 }
 
@@ -387,19 +493,19 @@ async function fetchStaticOgp(origin, request, lang = '') {
 // -----------------------------------------------------
 function rewriteOgpMeta(originRes, url, imgId) {
     const params = url.searchParams;
-    const { title, description, siteName } = buildOgMetaFromParams(params);
+    const isEn = (params.get('lang') || '').toLowerCase() === 'en';
+    const { title, description, siteName } = buildOgMetaFromParams(params, isEn);
     const currentUrl = url.toString();
-    const lang = (params.get('lang') || '').toLowerCase();
-    const staticOgpPath = lang === 'en' ? STATIC_OGP_PATH_EN : STATIC_OGP_PATH;
+    const staticOgpPath = isEn ? STATIC_OGP_PATH_EN : STATIC_OGP_PATH;
     // 可能なら拡張子付きのパス形式を使う（bots が拡張子のないURLを嫌うケースを回避）
     const ogImageUrl = imgId
         ? `${url.origin}/og-image/${imgId}.png`
         : `${url.origin}${staticOgpPath}`;
 
     // lang=en の場合は en_US、それ以外は ja_JP
-    const ogLocale = (params.get('lang') || '').toLowerCase() === 'en' ? 'en_US' : 'ja_JP';
+    const ogLocale = isEn ? 'en_US' : 'ja_JP';
     // lang=en の場合は代替言語を ja_JP、それ以外は en_US
-    const ogLocaleAlternate = (params.get('lang') || '').toLowerCase() === 'en' ? 'ja_JP' : 'en_US';
+    const ogLocaleAlternate = isEn ? 'ja_JP' : 'en_US';
 
     return new HTMLRewriter()
         .on('meta[property="og:title"]', new MetaContentRewriter(title))
@@ -411,17 +517,15 @@ function rewriteOgpMeta(originRes, url, imgId) {
         .on('meta[property="og:locale"]', new MetaContentRewriter(ogLocale))
         .on('meta[property="og:locale:alternate"]', new MetaContentRewriter(ogLocaleAlternate))
         .on('title', new TitleRewriter(title))
-        .on('head', new HeadInjector(ogImageUrl, title, description, ogLocale))
+        .on('head', new HeadInjector())
         .transform(originRes);
 }
 
 // -----------------------------------------------------
 // OGPテキスト生成
 // -----------------------------------------------------
-function buildOgMetaFromParams(params) {
+function buildOgMetaFromParams(params, isEn = (params.get('lang') || '').toLowerCase() === 'en') {
     const currencies = params.get('currencies');
-    const lang = (params.get('lang') || '').toLowerCase();
-    const isEn = lang === 'en';
 
     const siteName = isEn ? DEFAULT_TITLE_EN : DEFAULT_TITLE;
 
@@ -433,7 +537,6 @@ function buildOgMetaFromParams(params) {
         };
     }
 
-    const currencyList = parseCurrencyList(currencies);
     const baseCurrency = findBaseCurrency(params);
 
     if (!baseCurrency) {
@@ -444,11 +547,12 @@ function buildOgMetaFromParams(params) {
         };
     }
 
+    const currencyList = parseCurrencyList(currencies);
     const { key, value } = baseCurrency;
     const formattedValue = formatNumberWithLocale(value, params);
     const currencyCode = formatCurrencyCode(key);
 
-    // タイトルと説明をサニタイズ（XSS対策）
+    // タイトルと説明をトリム・長さ制限（HTMLRewriter側で自動エスケープ）
     if (isEn) {
         return {
             title: sanitizeText(`${formattedValue} ${currencyCode} | ${DEFAULT_TITLE_EN}`),
@@ -521,27 +625,16 @@ class TitleRewriter {
     }
 }
 
-// head に追加の OGP 画像メタを挿入する
-// XSS対策: 安全なメタ要素作成（エスケープ済みの値のみ使用）
-class HeadInjector {
-    constructor(ogImageUrl, title, description, locale) {
-        // URLと文字列の検証・サニタイズ
-        this.ogImageUrl = sanitizeText(ogImageUrl, 500);
-        this.title = sanitizeText(title);
-        this.description = sanitizeText(description);
-        this.locale = sanitizeText(locale || 'ja_JP');
-    }
-    element(el) {
-        // 安全にエスケープされた値でメタ要素を追加
-        // HTMLRewriterは setAttribute 経由で安全に挿入
-        const metaTags = [
-            `<meta property="og:image:type" content="image/png">`,
-            `<meta property="og:image:width" content="1200">`,
-            `<meta property="og:image:height" content="630">`
-        ].join('');
+const OGP_IMAGE_META_TAGS = [
+    `<meta property="og:image:type" content="image/png">`,
+    `<meta property="og:image:width" content="1200">`,
+    `<meta property="og:image:height" content="630">`
+].join('');
 
-        // 既にエスケープ済みなのでhtml:trueは安全
-        el.append(metaTags, { html: true });
+// head に追加の OGP 画像メタを挿入する
+class HeadInjector {
+    element(el) {
+        el.append(OGP_IMAGE_META_TAGS, { html: true });
     }
 }
 
