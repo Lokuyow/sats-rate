@@ -124,6 +124,18 @@ async function flushMicrotasks(rounds = 8) {
   }
 }
 
+// MessageChannel の応答など、マクロタスク経由で反映される状態を待つ。
+// 固定時間の待機は CI の負荷で間に合わないことがあるため、条件成立までポーリングする。
+async function waitFor(predicate, { timeoutMs = 2000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`waitFor: condition not met within ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
 async function setupSwTestEnv({
   controller = null,
   registration = null,
@@ -796,7 +808,7 @@ describe("serviceWorkerManager: controllerchange リロード一本化とマル�
     registration.active = v2;
     registration.waiting = null;
     dispatchControllerChange(v2);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(() => siteVersionEl.textContent === "2.42.0");
 
     assert.equal(getReloadCount(), 0);
     assert.equal(states.at(-1).newVersionAvailable, false);
