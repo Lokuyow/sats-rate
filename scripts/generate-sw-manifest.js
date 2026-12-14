@@ -95,13 +95,27 @@ function getReleaseVersion() {
   return packageJson.version.trim();
 }
 
+// git の core.autocrlf=true（Windows）では作業ツリーのテキストファイルが CRLF になるため、
+// 改行を LF に揃えてからハッシュする。こうしないと OS によって revision が変わり、
+// Windows では sw:check が常に失敗し、release で不要な revision 変更がコミットされる。
+const textExtensions = new Set([".css", ".html", ".js", ".json", ".svg"]);
+
+function readAssetForRevision(assetPath) {
+  const content = fs.readFileSync(path.join(projectRoot, assetPath.slice(1)));
+  if (!textExtensions.has(path.extname(assetPath))) {
+    return content;
+  }
+
+  return Buffer.from(content.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
+}
+
 function createRevision(assetList) {
   const hash = crypto.createHash("sha256");
 
   for (const assetPath of assetList) {
     hash.update(assetPath);
     hash.update("\n");
-    hash.update(fs.readFileSync(path.join(projectRoot, assetPath.slice(1))));
+    hash.update(readAssetForRevision(assetPath));
     hash.update("\n");
   }
 
@@ -122,7 +136,7 @@ function buildManifestContent() {
 const nextContent = buildManifestContent();
 
 if (shouldCheck) {
-  const currentContent = fs.existsSync(outputPath) ? fs.readFileSync(outputPath, "utf8") : "";
+  const currentContent = fs.existsSync(outputPath) ? fs.readFileSync(outputPath, "utf8").replace(/\r\n/g, "\n") : "";
 
   if (currentContent !== nextContent) {
     process.stderr.write("Service worker manifest is out of date. Run npm run sw:generate.\n");
