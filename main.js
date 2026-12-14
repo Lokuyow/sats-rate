@@ -1,5 +1,6 @@
 import { currencyManager } from "./assets/js/currencyManager.js";
-import { formatCurrency, getLocaleSeparators, parseInput, updateCustomOptions } from "./assets/js/numberUtils.js";
+import { formatCurrency, getLocaleSeparators, parseInput, removeGroupSeparators, updateCustomOptions } from "./assets/js/numberUtils.js";
+import { formatInputElement } from "./assets/js/inputFormatting.js";
 import {
   createRateUpdateController,
   isValidTimestamp,
@@ -8,6 +9,7 @@ import {
 } from "./assets/js/rateFreshness.js";
 import { loadJsonFromStorage } from "./assets/js/storage.js";
 import { showNotification } from "./assets/js/notification.js";
+import { setupPosDialogHandlers } from "./assets/js/posDialogHandlers.js";
 import {
   activateWaitingServiceWorkerOnStartup,
   applyServiceWorkerUpdate,
@@ -16,12 +18,15 @@ import {
   scheduleServiceWorkerInitialization,
   subscribeToServiceWorkerUpdates,
 } from "./assets/js/serviceWorkerManager.js";
+import {
+  ZAP_SCRIPT_URLS,
+  createExternalScriptLoader,
+  createOriginPreconnector,
+  createZapReadyFunctions,
+  setupLazyLoadedZapButton,
+} from "./assets/js/zapLazyLoader.js";
 
 const BASE_URL = "https://osats.money/";
-const ZAP_SCRIPT_URLS = {
-  zap: "https://cdn.jsdelivr.net/npm/nostr-zap@1",
-  zapView: "https://cdn.jsdelivr.net/npm/nostr-zap-view@1",
-};
 const dateTimeFormatOptions = {
   year: "numeric",
   month: "2-digit",
@@ -39,15 +44,27 @@ let baseCurrencyValue = {};
 window.baseCurrencyValue = baseCurrencyValue;
 window.selectedLocale = selectedLocale;
 let selectedCurrencies = [];
-let currencyInputFields = [];
+// 通貨コード → 入力欄。毎入力の document.getElementById を避けるためのキャッシュ（Issue #99）
+let currencyInputElementMap = new Map();
+// 現在 last-input-field クラスを付けている入力欄（基準通貨が変わったときだけクラスを付け替える）
+let activeInputElement = null;
 let currentCurrencyValues = {};
-const externalScriptLoaders = new Map();
-let zapButtonReadyPromise = null;
-let zapViewReadyPromise = null;
+const loadExternalScript = createExternalScriptLoader(document);
+const preconnectOrigin = createOriginPreconnector(document);
+const {
+  ensureZapButtonReady,
+  ensureZapViewReady,
+  isZapButtonReady,
+  isZapViewReady,
+} = createZapReadyFunctions({
+  win: window,
+  loadScript: loadExternalScript,
+});
 let clipboardShareModulePromise = null;
 let clipboardButtonHandlersInitialized = false;
 let posModulePromise = null;
 let posInstancePromise = null;
+let loadedPosInstance = null;
 let posDialogHandlersInitialized = false;
 const DEFAULT_SELECTED_CURRENCIES = ["sats", "btc", "jpy", "usd", "eur"];
 const RESERVED_QUERY_PARAMS = new Set(["d", "currencies", "ts", "img_id", "lang"]);
@@ -65,28 +82,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   await initializeApp();
 });
 
-function loadExternalScript(url, cacheKey) {
-  if (externalScriptLoaders.has(cacheKey)) {
-    return externalScriptLoaders.get(cacheKey);
-  }
-
-  const promise = new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = url;
-    script.async = true;
-    script.dataset.osatsExternal = cacheKey;
-    script.onload = () => resolve();
-    script.onerror = () => {
-      externalScriptLoaders.delete(cacheKey);
-      reject(new Error(`Failed to load script: ${cacheKey}`));
-    };
-    document.head.appendChild(script);
-  });
-
-  externalScriptLoaders.set(cacheKey, promise);
-  return promise;
-}
-
 function getClipboardShareModule() {
   if (!clipboardShareModulePromise) {
     clipboardShareModulePromise = import("./assets/js/clipboardShare.js");
@@ -97,7 +92,10 @@ function getClipboardShareModule() {
 
 function getPosModule() {
   if (!posModulePromise) {
-    posModulePromise = import("./assets/js/pos.js");
+    posModulePromise = import("./assets/js/pos.js").catch((error) => {
+      posModulePromise = null;
+      throw error;
+    });
   }
 
   return posModulePromise;
@@ -105,11 +103,17 @@ function getPosModule() {
 
 async function getPosInstance() {
   if (!posInstancePromise) {
-    posInstancePromise = getPosModule().then(({ Pos }) => {
-      const pos = new Pos();
-      pos.initialize();
-      return pos;
-    });
+    posInstancePromise = getPosModule()
+      .then(({ Pos }) => {
+        const pos = new Pos();
+        pos.initialize();
+        loadedPosInstance = pos;
+        return pos;
+      })
+      .catch((error) => {
+        posInstancePromise = null;
+        throw error;
+      });
   }
 
   return posInstancePromise;
@@ -169,58 +173,15 @@ function copyTextToClipboard(text, event, align = "right") {
   fallbackCopyTextToClipboard(text, event, align);
 }
 
-async function ensureZapButtonReady() {
-  if (window.nostrZap?.initTargets) {
-    return;
-  }
-
-  if (!zapButtonReadyPromise) {
-    zapButtonReadyPromise = loadExternalScript(ZAP_SCRIPT_URLS.zap, "nostr-zap");
-  }
-
-  await zapButtonReadyPromise;
-}
-
-async function ensureZapViewReady() {
-  if (!zapViewReadyPromise) {
-    zapViewReadyPromise = (async () => {
-      if (!window.nostrZapView) {
-        await loadExternalScript(ZAP_SCRIPT_URLS.zapView, "nostr-zap-view");
-      }
-
-      if (!window.nostrZapView) {
-        throw new Error("nostrZapView did not initialize correctly.");
-      }
-
-      if (typeof window.nostrZapView.initialize === "function") {
-        window.nostrZapView.initialize();
-        return;
-      }
-
-      if (typeof window.nostrZapView.nostrZapView === "function") {
-        window.nostrZapView.nostrZapView();
-        return;
-      }
-
-      throw new Error("nostrZapView does not expose an initialization method.");
-    })().catch((error) => {
-      zapViewReadyPromise = null;
-      throw error;
-    });
-  }
-
-  await zapViewReadyPromise;
-}
-
 async function handleClipboardButtonAfterLoad(button, event) {
   const clipboardShare = await getClipboardShareModule();
   const currency = button.dataset?.currency;
 
   if (button.id?.startsWith("copy-") && currency) {
-    const inputElement = document.getElementById(currency);
+    const inputElement = getCurrencyInputElement(currency);
     if (inputElement) {
       const separators = getLocaleSeparators(selectedLocale);
-      const sanitizedValue = inputElement.value.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "");
+      const sanitizedValue = removeGroupSeparators(inputElement.value, separators.groupSeparator);
       clipboardShare.copyToClipboard(sanitizedValue, event, "left");
     }
     return;
@@ -238,41 +199,39 @@ async function updateLightningUiPlaceholder() {
     return;
   }
 
-  const storedLightningAddress = window.localStorage.getItem("POS:LnAddress") ?? "";
-  const noAddressMessage = window.vanilla_i18n_instance?.translate("lightningAddress.errors.noAddressSet") || "";
-  lightningAddressOutput.value = storedLightningAddress || noAddressMessage;
+  let storedLightningAddress = window.localStorage.getItem("POS:LnAddress") ?? "";
   showInvoiceButton.disabled = !storedLightningAddress;
-}
-
-function setupLazyLoadedZapButton(button, ensureReady) {
-  if (!button) {
+  if (storedLightningAddress) {
+    lightningAddressOutput.value = storedLightningAddress;
     return;
   }
 
-  button.addEventListener(
-    "click",
-    async (event) => {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      button.setAttribute("aria-busy", "true");
+  const i18n = window.vanilla_i18n_instance;
+  if (i18n?.ready && !i18n.isReady) {
+    await i18n.ready;
+  }
 
-      try {
-        await ensureReady();
-        redispatchDeferredButtonClick(button);
-      } catch (error) {
-        console.error("Failed to initialize Zap library:", error);
-      } finally {
-        button.removeAttribute("aria-busy");
-      }
-    },
-    { capture: true, once: true }
-  );
+  storedLightningAddress = window.localStorage.getItem("POS:LnAddress") ?? "";
+  showInvoiceButton.disabled = !storedLightningAddress;
+  if (storedLightningAddress) {
+    lightningAddressOutput.value = storedLightningAddress;
+    return;
+  }
+
+  const noAddressMessage = i18n?.translate("lightningAddress.errors.noAddressSet") || "ライトニングアドレス未設定";
+  lightningAddressOutput.value = noAddressMessage;
 }
 
 function setupLazyLoadedZapHandlers() {
-  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady);
+  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady, {
+    isReady: isZapButtonReady,
+    onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zap),
+  });
   document.querySelectorAll("button[data-nzv-id]").forEach((button) => {
-    setupLazyLoadedZapButton(button, ensureZapViewReady);
+    setupLazyLoadedZapButton(button, ensureZapViewReady, {
+      isReady: isZapViewReady,
+      onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zapView),
+    });
   });
 }
 
@@ -285,6 +244,20 @@ function updateBaseCurrencyValue(currency, value) {
   const numericValue = Number.isFinite(value) ? value : 0;
   replaceBaseCurrencyValue({ [currency]: numericValue });
   return numericValue;
+}
+
+// 通貨の入力欄を返す。キャッシュが無い・DOM から外れている場合だけ getElementById で引き直す
+function getCurrencyInputElement(currency) {
+  const cached = currencyInputElementMap.get(currency);
+  if (cached?.isConnected) {
+    return cached;
+  }
+
+  const element = document.getElementById(currency);
+  if (element) {
+    currencyInputElementMap.set(currency, element);
+  }
+  return element;
 }
 
 function updateStoredCurrencyRates(nextRates) {
@@ -343,6 +316,9 @@ function buildCalculatedValues(inputField, inputValue) {
 }
 
 async function initializeApp() {
+  // 静的HTML上の Zap ボタンは通貨レート取得を待たずに即時操作可能にする
+  setupLazyLoadedZapHandlers();
+
   // CurrencyManagerのインスタンスを作成
   currencyManager.setRatesUpdateCallback(updateGlobalCurrencyRates);
 
@@ -354,10 +330,8 @@ async function initializeApp() {
   const initialFetchResult = await currencyManager.fetchCurrencyData(selectedCurrencies);
 
   // UIを更新
-  currencyManager.updateCurrencyInputs(selectedCurrencies);
-
-  // inputs変数を更新
-  currencyInputFields = selectedCurrencies.map((id) => document.getElementById(id));
+  currencyInputElementMap = currencyManager.updateCurrencyInputs(selectedCurrencies);
+  activeInputElement = null;
 
   // その他の初期化処理
   subscribeToServiceWorkerUpdates(({ newVersionAvailable: updateReady, isCheckingForUpdates, isActivatingUpdate }) => {
@@ -372,7 +346,6 @@ async function initializeApp() {
       }
 
       await displaySiteVersion();
-      await checkForServiceWorkerUpdates();
     })
     .catch((error) => {
       console.error("An error occurred while scheduling service worker initialization:", error);
@@ -392,7 +365,6 @@ async function initializeApp() {
 function setupEventListeners() {
   setupInputFieldsEventListeners();
   setupLazyLoadedClipboardHandlers();
-  setupLazyLoadedZapHandlers();
   document.getElementById("update-prices").addEventListener("click", () => {
     void updateElementsBasedOnTimestamp();
   });
@@ -480,11 +452,12 @@ function getUpdateButtonElements() {
 }
 
 function getTranslatedUpdateButtonText(translationKey, fallbackText) {
-  if (!window.vanilla_i18n_instance || !window.vanilla_i18n_instance._translationData) {
+  const i18n = window.vanilla_i18n_instance;
+  if (!i18n || (!i18n.isReady && !i18n._translationData)) {
     return fallbackText;
   }
 
-  return window.vanilla_i18n_instance.translate(translationKey) || fallbackText;
+  return i18n.translate(translationKey) || fallbackText;
 }
 
 function updateUpdateButtonState(isUpdateReady, isBusy = isServiceWorkerUpdateBusy) {
@@ -504,17 +477,21 @@ function updateUpdateButtonState(isUpdateReady, isBusy = isServiceWorkerUpdateBu
   if (spinnerWrapper) {
     spinnerWrapper.style.display = isBusy ? "block" : "none";
   }
+
+  const i18n = window.vanilla_i18n_instance;
+  if (i18n && !i18n.isReady && i18n.ready) {
+    void i18n.ready.then(() => {
+      if (label.getAttribute("vanilla-i18n") === translationKey) {
+        label.textContent = getTranslatedUpdateButtonText(translationKey, fallbackText);
+      }
+    });
+  }
 }
 
 function setupInputFieldEventListeners(element) {
-  element.addEventListener("keyup", handleInputFormatting);
   element.addEventListener("focus", handleFocus);
   element.addEventListener("contextmenu", handleContextMenu);
-  element.addEventListener("paste", handleInputFormatting);
-  // 右クリックメニューからの貼り付けでは keyup が発生せず、paste イベントは
-  // 挿入前に発火するため、貼り付けた内容が整形されない。値の変更後に発火する
-  // input イベントでも整形する（Ctrl+V・タイピング時は従来の経路と冪等に重なる）
-  element.addEventListener("input", handleInputFormatting);
+  element.addEventListener("input", handleCurrencyInput);
   element.addEventListener("keydown", function (event) {
     if (event.key === "Enter") {
       this.blur();
@@ -530,10 +507,7 @@ function updateGlobalCurrencyRates(rates) {
 }
 
 function setupInputFieldsEventListeners() {
-  currencyInputFields.forEach((element) => {
-    if (!element) return; // elementがnullでないことを保証
-    setupInputFieldEventListeners(element);
-  });
+  currencyInputElementMap.forEach((element) => setupInputFieldEventListeners(element));
 }
 
 async function handleOnline() {
@@ -665,15 +639,12 @@ function processGlobalValues(queryParamsBase) {
   }
 }
 
-// キーボードから入力したときの直接入力フィールドの処理
-function handleInputFormatting(event) {
+// 単一の input パイプライン（整形 → 基準値更新 → 他通貨再計算）
+function handleCurrencyInput(event) {
   const inputElement = event.target;
-  addCommasToInput(inputElement);
-
-  // 計算元の通貨とその値を保存
   const currencyId = inputElement.id;
-  const inputValue = parseFloat(parseInput(inputElement.value, selectedLocale)) || 0;
-  updateBaseCurrencyValue(currencyId, inputValue);
+  const inputValue = formatInputElement(inputElement, selectedLocale);
+  calculateValues(currencyId, inputValue);
 }
 
 // 現在の入力値をデフォルト値としてローカルストレージに保存
@@ -681,7 +652,8 @@ function saveCurrentValuesAsDefault(event) {
   const currentValues = {};
 
   if (lastUpdatedField) {
-    const rawValue = document.getElementById(lastUpdatedField).value;
+    const lastUpdatedElement = getCurrencyInputElement(lastUpdatedField);
+    const rawValue = lastUpdatedElement ? lastUpdatedElement.value : "";
     const sanitizedValue = parseInput(rawValue, selectedLocale);
     currentValues[lastUpdatedField] = sanitizedValue;
   }
@@ -694,7 +666,7 @@ function saveCurrentValuesAsDefault(event) {
 }
 
 function getInputValue(id) {
-  const element = document.getElementById(id);
+  const element = getCurrencyInputElement(id);
   return element ? parseInput(element.value, selectedLocale) : 0;
 }
 
@@ -703,7 +675,7 @@ function prepareAndCalculate(baseCurrencyValue) {
   // baseCurrencyValue から最初の通貨コードを取得
   const baseCurrency = Object.keys(baseCurrencyValue)[0];
   const currencyValue = Number(baseCurrencyValue[baseCurrency]) || 0;
-  const currencyInputField = document.getElementById(baseCurrency);
+  const currencyInputField = getCurrencyInputElement(baseCurrency);
 
   if (baseCurrency && currencyInputField) {
     // 通貨値をフォーマット
@@ -735,119 +707,26 @@ function calculateValues(inputField, sourceValue = null) {
 
   // 入力フィールドの更新
   selectedCurrencies.forEach((currency) => {
-    const element = document.getElementById(currency);
+    if (currency === inputField) {
+      return;
+    }
 
-    if (element) {
-      // 直接入力ボックス
-      if (currency === inputField) {
-        // カーソル位置の維持
-        const caretPos = element.selectionStart;
-        element.setSelectionRange(caretPos, caretPos);
-      } else {
-        // 値のフォーマットと更新（レートが無い通貨は 0 と誤認させないよう「—」を表示）
-        const formattedValue =
-          inputValues[currency] === null
-            ? "—"
-            : formatCurrency(inputValues[currency], currency, selectedLocale, true, significantDigits);
-        if (element.value !== formattedValue) {
-          element.value = formattedValue;
-        }
-      }
+    const element = getCurrencyInputElement(currency);
+    if (!element) {
+      return;
+    }
+
+    // 値のフォーマットと更新（レートが無い通貨は 0 と誤認させないよう「—」を表示）
+    const formattedValue =
+      inputValues[currency] === null
+        ? "—"
+        : formatCurrency(inputValues[currency], currency, selectedLocale, true, significantDigits);
+    if (element.value !== formattedValue) {
+      element.value = formattedValue;
     }
   });
 
   changeBackgroundColorFromId(inputField);
-}
-
-// 直接入力時の数値処理
-function addCommasToInput(inputElement) {
-  const originalCaretPos = inputElement.selectionStart;
-  const originalSelectionEnd = inputElement.selectionEnd;
-  const separators = getLocaleSeparators(selectedLocale);
-  const rawValue = inputElement.value;
-  const originalValue = parseInput(inputElement.value, selectedLocale);
-
-  if (originalValue === "") {
-    // 欄が実質的に空（空文字・区切り文字・空白だけ）の場合は空欄を維持する
-    // （"0" を書き戻さない）。計算側は空欄を 0 として扱う。
-    // 一方、解釈できない文字が入っている場合は表示と計算（0扱い）が
-    // 食い違うため、従来どおり "0" に戻す。
-    const contentWithoutSeparators = rawValue.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "").trim();
-    if (contentWithoutSeparators !== "") {
-      inputElement.value = "0";
-      inputElement.selectionStart = 1;
-      inputElement.selectionEnd = 1;
-    }
-    return;
-  }
-
-  let preSeparatorCount = (inputElement.value.slice(0, originalCaretPos).match(new RegExp(`\\${separators.groupSeparator}`, "g")) || []).length;
-
-  let formattedValue;
-  // 整数部が空の場合、整形で先頭に "0" が補われる（"." → "0."）。
-  // その 1 文字分、カーソル位置も後ろへずらす必要がある。
-  let leadingZeroAdded = false;
-  if (originalValue.endsWith(".") || (originalValue.includes(".") && originalCaretPos > originalValue.indexOf("."))) {
-    const parts = originalValue.split(".");
-    const integerPart = parts[0];
-    leadingZeroAdded = integerPart === "";
-    // 整数部が空（小数点から入力を始めた場合）は 0 として整形する（NaN 表示を防ぐ）
-    formattedValue = new Intl.NumberFormat(selectedLocale, { numberingSystem: "latn" }).format(parseFloat(integerPart) || 0);
-
-    if (parts[1] !== undefined) {
-      formattedValue += separators.decimalSeparator + parts[1];
-    } else if (originalValue.endsWith(".")) {
-      formattedValue += separators.decimalSeparator;
-    }
-  } else if (originalValue.includes(".")) {
-    // 編集中（カーソルが小数点より前）は小数部を文字列のまま保持する。
-    // formatCurrency は maximumFractionDigits で小数部を丸めるため使わない。
-    const parts = originalValue.split(".");
-    const integerPart = parts[0];
-    leadingZeroAdded = integerPart === "";
-    formattedValue = new Intl.NumberFormat(selectedLocale, { numberingSystem: "latn" }).format(parseFloat(integerPart) || 0);
-    formattedValue += separators.decimalSeparator + parts[1];
-  } else {
-    const currencyId = inputElement.id;
-    formattedValue = formatCurrency(originalValue, currencyId, selectedLocale, false);
-  }
-
-  let postSeparatorCount = (formattedValue.slice(0, originalCaretPos).match(new RegExp(`\\${separators.groupSeparator}`, "g")) || []).length;
-  let diffSeparatorCount = postSeparatorCount - preSeparatorCount;
-
-  if (inputElement.value !== formattedValue) {
-    inputElement.value = formattedValue;
-
-    if (originalCaretPos === 0 && originalSelectionEnd === originalValue.length) {
-      inputElement.selectionStart = 0;
-      inputElement.selectionEnd = formattedValue.length;
-      return;
-    }
-
-    // 指数表記の展開など、区切り文字の増減では説明できない書き換えが起きたときは、
-    // 元のキャレット位置が新しい値に対応しなくなるため、キャレットを末尾に置く
-    // （例: "1e-8" を貼り付けると "0.00000001" になり、元の位置 4 のままだと途中に入る）
-    const rawLengthWithoutSeparators = rawValue.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "").length;
-    if (rawLengthWithoutSeparators !== originalValue.length) {
-      inputElement.selectionStart = formattedValue.length;
-      inputElement.selectionEnd = formattedValue.length;
-      return;
-    }
-
-    let newCaretPos = originalCaretPos + diffSeparatorCount;
-
-    // 先頭に "0" を補った場合、小数点より後ろにあったカーソルは補った 1 文字分ずらす。
-    // ずらさないと "." → "0." でカーソルが小数点の手前に残り、続けて "5" を打つと "5." になる。
-    if (leadingZeroAdded && originalCaretPos > originalValue.indexOf(".")) {
-      newCaretPos += 1;
-    }
-
-    if (newCaretPos < 0) newCaretPos = 0;
-    if (newCaretPos > formattedValue.length) newCaretPos = formattedValue.length;
-
-    inputElement.selectionStart = newCaretPos;
-    inputElement.selectionEnd = newCaretPos;
-  }
 }
 
 // 有効桁数を算出する
@@ -933,10 +812,18 @@ function isMobileDevice() {
 
 //計算元の入力ボックスの色を変更
 function changeBackgroundColorFromId(id) {
-  currencyInputFields.forEach((input) => input.classList.remove("last-input-field"));
+  const targetInput = getCurrencyInputElement(id);
+  if (!targetInput) {
+    return;
+  }
 
-  const targetInput = document.getElementById(id);
+  if (activeInputElement === targetInput) {
+    return;
+  }
+
+  activeInputElement?.classList.remove("last-input-field");
   targetInput.classList.add("last-input-field");
+  activeInputElement = targetInput;
 }
 
 function setupLazyLoadedClipboardHandlers() {
@@ -976,11 +863,12 @@ function setupLazyLoadedClipboardHandlers() {
 async function pasteFromClipboardToInput(currency) {
   const clipboardShare = await getClipboardShareModule();
   const clipboardData = await clipboardShare.readFromClipboard();
-  const inputElement = document.getElementById(currency);
+  const inputElement = getCurrencyInputElement(currency);
+  if (!inputElement) {
+    return;
+  }
   inputElement.value = clipboardData;
-  lastUpdatedField = currency;
-  handleInputFormatting({ target: inputElement });
-  calculateValues(currency);
+  handleCurrencyInput({ target: inputElement });
 }
 
 // Web Share API イベントハンドラー（clipboardShare.jsのラッパー）
@@ -1010,24 +898,6 @@ function setupThemeToggle() {
   });
 }
 
-function prepareReloadAfterServiceWorkerControllerChange() {
-  if (!("serviceWorker" in navigator)) {
-    return { cancel: () => {} };
-  }
-
-  const reloadPage = () => {
-    navigator.serviceWorker.removeEventListener("controllerchange", reloadPage);
-    window.location.reload();
-  };
-
-  navigator.serviceWorker.addEventListener("controllerchange", reloadPage);
-  return {
-    cancel: () => {
-      navigator.serviceWorker.removeEventListener("controllerchange", reloadPage);
-    },
-  };
-}
-
 // サイト更新ボタン
 async function checkForUpdates(event) {
   lastClickEvent = event; // クリックイベントを保存
@@ -1035,26 +905,20 @@ async function checkForUpdates(event) {
     return;
   }
 
-  const reloadAfterUpdate = isServiceWorkerUpdateReady ? prepareReloadAfterServiceWorkerControllerChange() : null;
-
   try {
     const result = isServiceWorkerUpdateReady ? await applyServiceWorkerUpdate() : await checkForServiceWorkerUpdates();
 
     if (result.status === "no-update") {
-      reloadAfterUpdate?.cancel();
       const message = window.vanilla_i18n_instance.translate("showNotification.up");
       showNotification(message, lastClickEvent);
     } else if (result.status === "update-ready") {
-      reloadAfterUpdate?.cancel();
       updateUpdateButtonState(true);
     } else if (result.status === "activating" || result.status === "busy") {
       return;
     } else if (result.status === "unavailable") {
-      reloadAfterUpdate?.cancel();
       console.warn("No active service worker registration found");
     }
   } catch (error) {
-    reloadAfterUpdate?.cancel();
     console.error("An error occurred while checking for updates:", error);
   }
 }
@@ -1066,105 +930,11 @@ function setupLazyLoadedPosDialogHandlers() {
 
   posDialogHandlersInitialized = true;
 
-  /**
-   * ライトニングアドレスのダイアログの制御
-   */
-  const showAddressButton = document.getElementById("show-lightning-address-dialog");
-  const lnDialog = document.getElementById("update-lightning-address-dialog");
-  const lnDialogSubmitButton = document.getElementById("lightning-address-submit-button");
-  const lnDialogCloseButton = document.getElementById("lightning-address-close-button");
-  const lnDialogClearButton = document.getElementById("lightning-address-clear-button");
-  const lnAddressForm = document.getElementById("lightning-address-form");
-
-  if (!showAddressButton || !lnDialog || !lnDialogSubmitButton || !lnDialogCloseButton || !lnDialogClearButton || !lnAddressForm) {
-    return;
-  }
-
-  // ダイアログを開く
-  showAddressButton.addEventListener("click", async () => {
-    await getPosInstance();
-    lnDialog.showModal();
-  });
-
-  // ダイアログを閉じる
-  lnDialogCloseButton.addEventListener("click", (event) => {
-    event.preventDefault(); // フォームを送信しない
-    lnDialog.close();
-  });
-
-  // フォームをクリアして設定
-  lnDialogClearButton.addEventListener("click", async (event) => {
-    event.preventDefault(); // フォームを送信しない
-    const pos = await getPosInstance();
-    pos.clearLnAddress();
-    lnDialog.close();
-  });
-
-  // ライトニングアドレスのダイアログの外側をクリックして閉じる
-  lnDialog.addEventListener("click", (event) => {
-    const rect = lnDialog.getBoundingClientRect();
-    const isInDialog = rect.top <= event.clientY && event.clientY <= rect.bottom && rect.left <= event.clientX && event.clientX <= rect.right;
-
-    if (!isInDialog) {
-      lnDialog.close();
-    }
-  });
-
-  // アドレスを設定する
-  lnDialogSubmitButton.addEventListener("click", async (event) => {
-    const isValid = lnAddressForm.checkValidity();
-    if (!isValid) {
-      return;
-    }
-
-    const pos = await getPosInstance();
-    pos.setLnAddress(lnAddressForm);
-    updateLightningUiPlaceholder();
-    event.preventDefault(); // フォームを送信しない
-    lnDialog.close();
-  });
-
-  /**
-   * 支払いインボイスのQRコードダイアログの制御
-   */
-  const showInvoiceButton = document.getElementById("show-invoice-dialog");
-  const invoiceDialog = document.getElementById("lightning-invoice-dialog");
-  const invoiceDialogCloseButton = document.getElementById("lightning-invoice-close-button");
-
-  if (!showInvoiceButton || !invoiceDialog || !invoiceDialogCloseButton) {
-    return;
-  }
-
-  // ダイアログを開く
-  showInvoiceButton.addEventListener("click", async () => {
-    const pos = await getPosInstance();
-    invoiceDialog.showModal();
-    pos.showInvoice();
-  });
-
-  // ダイアログを閉じる
-  invoiceDialogCloseButton.addEventListener("click", async (event) => {
-    event.preventDefault(); // フォームを送信しない
-    invoiceDialog.close();
-    const pos = await getPosInstance();
-    pos.clearMessage();
-  });
-
-  // インボイスのダイアログの外側をクリックして閉じる
-  invoiceDialog.addEventListener("click", (event) => {
-    const rect = invoiceDialog.getBoundingClientRect();
-    const isInDialog =
-      rect.top <= event.clientY &&
-      event.clientY <= rect.bottom &&
-      rect.left <= event.clientX &&
-      event.clientX <= rect.right;
-
-    if (!isInDialog) {
-      invoiceDialog.close();
-      void getPosInstance().then((pos) => {
-        pos.clearMessage();
-      });
-    }
+  setupPosDialogHandlers({
+    document,
+    getPosInstance,
+    getLoadedPosInstance: () => loadedPosInstance,
+    updateLightningUiPlaceholder,
   });
 }
 
@@ -1172,3 +942,5 @@ function setupLazyLoadedPosDialogHandlers() {
 window.satsRate = {
   calculateValues,
 };
+
+export { updateLightningUiPlaceholder, getTranslatedUpdateButtonText, updateUpdateButtonState };

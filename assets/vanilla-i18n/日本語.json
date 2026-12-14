@@ -73,12 +73,14 @@
       "invalidAmount": "数量が不正です。{min} sats～{max} satsの間である必要があります。",
       "cannotFetchData": "アドレスデータを取得できません。",
       "cannotGetInvoice": "インボイスを取得できません。",
-      "insecureCallback": "接続先のウォレットが安全な接続（https）に対応していないため、インボイスを作成できません"
+      "insecureCallback": "接続先のウォレットが安全な接続（https）に対応していないため、インボイスを作成できません",
+      "timeout": "接続がタイムアウトしました。時間をおいて再度お試しください。"
     }
   },
   "pos": {
     "errors": {
-      "invoiceCreationFailed": "インボイスを作成できません。ライトニングアドレスが間違っていないか確認してください。"
+      "invoiceCreationFailed": "インボイスを作成できません。ライトニングアドレスが間違っていないか確認してください。",
+      "invalidAmount": "金額が未入力または計算できないため、インボイスを作成できません。"
     }
   },
   "about": {
