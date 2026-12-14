@@ -47,172 +47,172 @@ async function hasLegacyCache() {
   return keys.some((key) => key.startsWith(LEGACY_CACHE_PREFIX));
 }
 
-function withAssetHashHeader(response, hash) {
-  if (!hash) {
-    return response;
-  }
+// --- Asset hashing --------------------------------------------------------
+// Must stay in sync with scripts/generate-sw-manifest.js: text assets are
+// hashed with CRLF normalized to LF, and the hash is the first 12 hex digits
+// of SHA-256.
+const TEXT_ASSET_EXTENSIONS = new Set([".css", ".html", ".js", ".json", ".svg"]);
+const CR = 0x0d;
+const LF = 0x0a;
 
-  const headers = [];
-  for (const [key, value] of response.headers.entries()) {
-    if (key.toLowerCase() !== ASSET_HASH_HEADER) {
-      headers.push([key, value]);
-    }
-  }
-  headers.push([ASSET_HASH_HEADER, hash]);
-
-  const body = response.status === 204 || response.status === 205 || response.status === 304 ? null : response.body;
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+function isTextAsset(pathname) {
+  const lastDot = pathname.lastIndexOf(".");
+  return lastDot > pathname.lastIndexOf("/") && TEXT_ASSET_EXTENSIONS.has(pathname.slice(lastDot).toLowerCase());
 }
 
-async function runWithConcurrency(items, concurrency, worker) {
-  if (items.length === 0) {
-    return;
+function normalizeLineEndings(bytes) {
+  const normalized = new Uint8Array(bytes.length);
+  let length = 0;
+  for (let index = 0; index < bytes.length; index += 1) {
+    if (bytes[index] === CR && bytes[index + 1] === LF) {
+      continue;
+    }
+    normalized[length] = bytes[index];
+    length += 1;
   }
+  return normalized.subarray(0, length);
+}
 
+async function computeAssetHash(pathname, body) {
+  const bytes = new Uint8Array(body);
+  const digest = await crypto.subtle.digest("SHA-256", isTextAsset(pathname) ? normalizeLineEndings(bytes) : bytes);
+  return Array.from(new Uint8Array(digest).subarray(0, 6), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Returns a copy of a network response labelled with the hash of its actual
+ * body. The label is computed rather than copied from the manifest so that a
+ * stale response (e.g. served by a CDN edge right after a deploy) is never
+ * mistaken for the expected version and carried over to later releases.
+ */
+async function toCacheableResponse(pathname, response) {
+  const body = await response.arrayBuffer();
+  const headers = new Headers(response.headers);
+  headers.set(ASSET_HASH_HEADER, await computeAssetHash(pathname, body));
+  return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function isCacheableNetworkResponse(response) {
+  return response.ok && !response.redirected;
+}
+
+function hasExpectedHash(response, expectedHash) {
+  return Boolean(response && expectedHash && response.headers.get(ASSET_HASH_HEADER) === expectedHash);
+}
+
+// --- Install --------------------------------------------------------------
+
+/** Runs `worker` over `items` with at most `concurrency` calls in flight and returns results in input order. */
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
   let nextIndex = 0;
-  const workerCount = Math.min(concurrency, items.length);
-  const runners = Array.from({ length: workerCount }, async () => {
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (nextIndex < items.length) {
-      const currentIndex = nextIndex;
+      const index = nextIndex;
       nextIndex += 1;
-      await worker(items[currentIndex], currentIndex);
+      results[index] = await worker(items[index]);
     }
   });
-
   await Promise.all(runners);
+  return results;
 }
 
-async function openOldReleaseCaches() {
+/** Opens the caches of previous releases, newest first. Failures only disable reuse. */
+async function openPreviousReleaseCaches() {
   if (ASSET_HASHES.size === 0) {
     return [];
   }
 
   try {
     const keys = await caches.keys();
-    const oldKeys = keys.filter((key) => key.startsWith(RELEASE_CACHE_PREFIX) && key !== CACHE_NAME).reverse();
-    const opened = await Promise.allSettled(oldKeys.map((key) => caches.open(key)));
+    const previousKeys = keys.filter((key) => key.startsWith(RELEASE_CACHE_PREFIX) && key !== CACHE_NAME).reverse();
+    const opened = await Promise.allSettled(previousKeys.map((key) => caches.open(key)));
     return opened.filter((result) => result.status === "fulfilled").map((result) => result.value);
   } catch {
     return [];
   }
 }
 
-function isReusableResponse(response, expectedHash) {
-  return Boolean(
-    response &&
-      response.ok &&
-      !response.redirected &&
-      response.headers &&
-      response.headers.get(ASSET_HASH_HEADER) === expectedHash
-  );
+async function matchQuietly(cache, pathname) {
+  try {
+    return await cache.match(pathname);
+  } catch {
+    return undefined;
+  }
 }
 
-async function findReusableResponse(normalizedPath, expectedHash, currentCache, oldCaches) {
+/**
+ * Makes sure the current cache holds the expected version of an asset without
+ * touching the network. Returns true when the current cache already had it or
+ * it was copied over from a previous release cache.
+ */
+async function reuseCachedAsset(assetPath, cache, previousCaches) {
+  const pathname = toNormalizedPathname(assetPath);
+  const expectedHash = ASSET_HASHES.get(pathname);
   if (!expectedHash) {
-    return null;
+    return false;
   }
 
-  try {
-    const currentMatch = await currentCache.match(normalizedPath);
-    if (isReusableResponse(currentMatch, expectedHash)) {
-      return { response: currentMatch, alreadyInCurrentCache: true };
-    }
-  } catch {
-    // Ignore read errors on current cache and check older caches.
+  if (hasExpectedHash(await matchQuietly(cache, pathname), expectedHash)) {
+    return true;
   }
 
-  for (const oldCache of oldCaches) {
-    try {
-      const oldMatch = await oldCache.match(normalizedPath);
-      if (isReusableResponse(oldMatch, expectedHash)) {
-        return { response: oldMatch, alreadyInCurrentCache: false };
+  for (const previousCache of previousCaches) {
+    const previous = await matchQuietly(previousCache, pathname);
+    if (hasExpectedHash(previous, expectedHash)) {
+      try {
+        await cache.put(pathname, previous);
+        return true;
+      } catch {
+        return false;
       }
-    } catch {
-      // Ignore read errors on one old cache and continue searching.
     }
   }
 
-  return null;
+  return false;
+}
+
+/** Fetches one asset into the cache. Returns false on failure instead of throwing (Issue #15). */
+async function cacheAssetFromNetwork(assetPath, cache) {
+  const pathname = toNormalizedPathname(assetPath);
+  try {
+    const response = await fetch(assetPath, { cache: "no-cache" });
+    if (!isCacheableNetworkResponse(response)) {
+      return false;
+    }
+    await cache.put(pathname, await toCacheableResponse(pathname, response));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function populateReleaseCache() {
   const cache = await caches.open(CACHE_NAME);
-  const oldCaches = await openOldReleaseCaches();
+  const previousCaches = await openPreviousReleaseCaches();
 
-  const needsFetch = new Array(PRECACHE_ASSETS.length).fill(false);
+  // 1. Carry over unchanged precache assets from previous releases.
+  const reused = await mapWithConcurrency(PRECACHE_ASSETS, INSTALL_FETCH_CONCURRENCY, (assetPath) =>
+    reuseCachedAsset(assetPath, cache, previousCaches)
+  );
 
-  // Reuse unchanged assets from the current or previous release caches
-  // before hitting the network.
-  await runWithConcurrency(PRECACHE_ASSETS, INSTALL_FETCH_CONCURRENCY, async (assetPath, index) => {
-    const normalizedPath = toNormalizedPathname(assetPath);
-    const expectedHash = ASSET_HASHES.get(normalizedPath);
-    const reusable = await findReusableResponse(normalizedPath, expectedHash, cache, oldCaches);
-
-    if (reusable) {
-      if (reusable.alreadyInCurrentCache) {
-        return;
-      }
-
-      try {
-        await cache.put(normalizedPath, reusable.response);
-        return;
-      } catch {
-        // Fall back to network fetch if transferring the cached response fails.
-      }
-    }
-
-    needsFetch[index] = true;
-  });
-
-  const fetchTargets = [];
-  for (let index = 0; index < PRECACHE_ASSETS.length; index += 1) {
-    if (needsFetch[index]) {
-      fetchTargets.push({ assetPath: PRECACHE_ASSETS[index], index });
-    }
-  }
-
-  // Cache each missing or updated asset individually with bounded concurrency
-  // so one failed fetch does not fail the whole install (Issue #15).
-  const failed = new Array(PRECACHE_ASSETS.length).fill(false);
-  await runWithConcurrency(fetchTargets, INSTALL_FETCH_CONCURRENCY, async ({ assetPath, index }) => {
-    const normalizedPath = toNormalizedPathname(assetPath);
-    const expectedHash = ASSET_HASHES.get(normalizedPath);
-
-    try {
-      const response = await fetch(assetPath, { cache: "no-cache" });
-      if (!response.ok) {
-        throw new TypeError(`Request failed: ${response.status}`);
-      }
-      await cache.put(normalizedPath, withAssetHashHeader(response, expectedHash));
-    } catch {
-      failed[index] = true;
-    }
-  });
-
-  const failedAssets = PRECACHE_ASSETS.filter((_, index) => failed[index]);
+  // 2. Fetch only new or changed assets, with bounded concurrency.
+  const missingAssets = PRECACHE_ASSETS.filter((_, index) => !reused[index]);
+  const fetched = await mapWithConcurrency(missingAssets, INSTALL_FETCH_CONCURRENCY, (assetPath) =>
+    cacheAssetFromNetwork(assetPath, cache)
+  );
+  const failedAssets = missingAssets.filter((_, index) => !fetched[index]);
   if (failedAssets.length > 0) {
+    // Failed assets are fetched and backfilled on demand by the fetch handler.
     console.warn(`Failed to cache ${failedAssets.length} asset(s) during service worker install:`, failedAssets);
   }
 
-  // Carry over already-cached on-demand assets whose hash is unchanged so
-  // previously visited /currencies/ icons remain available offline.
-  if (oldCaches.length > 0 && ON_DEMAND_ASSETS.length > 0) {
-    await runWithConcurrency(ON_DEMAND_ASSETS, INSTALL_FETCH_CONCURRENCY, async (assetPath) => {
-      const normalizedPath = toNormalizedPathname(assetPath);
-      const expectedHash = ASSET_HASHES.get(normalizedPath);
-      if (!expectedHash) {
-        return;
-      }
-
-      const reusable = await findReusableResponse(normalizedPath, expectedHash, cache, oldCaches);
-      if (reusable && !reusable.alreadyInCurrentCache) {
-        await cache.put(normalizedPath, reusable.response).catch(() => {});
-      }
-    });
+  // 3. Keep on-demand assets (e.g. /currencies/ icons) that were already
+  //    cached and are unchanged; the rest are fetched when first requested.
+  if (previousCaches.length > 0) {
+    await mapWithConcurrency(ON_DEMAND_ASSETS, INSTALL_FETCH_CONCURRENCY, (assetPath) =>
+      reuseCachedAsset(assetPath, cache, previousCaches)
+    );
   }
 }
 
@@ -282,9 +282,12 @@ self.addEventListener(
         // so they work offline afterwards. Redirected responses are skipped
         // because browsers reject them when reused for navigations.
         const networkResponse = await fetch(ev.request);
-        if (networkResponse.ok && !networkResponse.redirected) {
-          const responseToCache = withAssetHashHeader(networkResponse.clone(), ASSET_HASHES.get(cacheKey));
-          ev.waitUntil(cache.put(cacheKey, responseToCache).catch(() => {}));
+        if (isCacheableNetworkResponse(networkResponse)) {
+          ev.waitUntil(
+            toCacheableResponse(cacheKey, networkResponse.clone())
+              .then((response) => cache.put(cacheKey, response))
+              .catch(() => {})
+          );
         }
         return networkResponse;
       })()

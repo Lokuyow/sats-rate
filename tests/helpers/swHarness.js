@@ -4,11 +4,22 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import vm from "node:vm";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SW_SOURCE = readFileSync(join(repoRoot, "sw.js"), "utf8");
 export const ORIGIN = "https://osats.example";
+
+/**
+ * scripts/generate-sw-manifest.js と同じ方式（テキストは CRLF→LF、SHA-256 先頭 12 桁）で
+ * アセット内容のハッシュを計算する。テストの manifest.assetHashes を組み立てるのに使う。
+ */
+export function assetHash(content, { text = true } = {}) {
+  const bytes = typeof content === "string" ? Buffer.from(content) : Buffer.from(content);
+  const normalized = text ? Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1") : bytes;
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+}
 
 function toKey(input) {
   const url = typeof input === "string" ? input : input.url;
@@ -104,6 +115,8 @@ export function loadServiceWorker({ manifest, network } = {}) {
   const sandbox = {
     URL,
     Response,
+    Headers,
+    crypto: globalThis.crypto,
     Promise,
     Map,
     Set,

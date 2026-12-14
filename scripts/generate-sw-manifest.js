@@ -38,6 +38,11 @@ function isOnDemandRelativePath(relativePath) {
   return onDemandPathPrefixes.some((prefix) => relativePath.startsWith(prefix));
 }
 
+// 既存 manifest と順序（＝ revision）を変えないため、従来どおり localeCompare で並べる
+function compareWebPaths(left, right) {
+  return left.localeCompare(right);
+}
+
 function toWebPath(absolutePath) {
   const relativePath = path.relative(projectRoot, absolutePath).replace(/\\/g, "/");
   return `/${relativePath}`;
@@ -103,8 +108,8 @@ function buildAssetGroups() {
     }
   }
 
-  assets.sort((left, right) => left.localeCompare(right));
-  onDemandAssets.sort((left, right) => left.localeCompare(right));
+  assets.sort(compareWebPaths);
+  onDemandAssets.sort(compareWebPaths);
 
   return { assets, onDemandAssets };
 }
@@ -120,6 +125,8 @@ function getReleaseVersion() {
 // git の core.autocrlf=true（Windows）では作業ツリーのテキストファイルが CRLF になるため、
 // 改行を LF に揃えてからハッシュする。こうしないと OS によって revision が変わり、
 // Windows では sw:check が常に失敗し、release で不要な revision 変更がコミットされる。
+// assetHashes も同じ方式で計算する。sw.js はキャッシュ時に受け取った内容から同じ方式で
+// ハッシュを計算して照合するため、拡張子一覧と正規化の方法は sw.js 側と揃えること。
 const textExtensions = new Set([".css", ".html", ".js", ".json", ".svg"]);
 
 function readAssetForRevision(assetPath) {
@@ -132,7 +139,7 @@ function readAssetForRevision(assetPath) {
 }
 
 function createRevisionAndAssetHashes(assets, onDemandAssets) {
-  const allAssets = [...assets, ...onDemandAssets].sort((left, right) => left.localeCompare(right));
+  const allAssets = [...assets, ...onDemandAssets].sort(compareWebPaths);
   const revisionHash = crypto.createHash("sha256");
   const assetHashes = {};
 

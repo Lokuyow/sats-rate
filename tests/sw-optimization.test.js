@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { FakeCache, loadServiceWorker, ORIGIN } from "./helpers/swHarness.js";
+import { assetHash, FakeCache, loadServiceWorker, ORIGIN } from "./helpers/swHarness.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_SCRIPT = join(repoRoot, "scripts", "generate-sw-manifest.js");
@@ -38,10 +38,10 @@ describe("差分キャッシュ引き継ぎ（release v1 → v2）", () => {
     revision: "rev000000001",
     assets: ["/assets/css/common.css", "/assets/vanilla-i18n/日本語.json", "/index.html", "/main.js"],
     assetHashes: {
-      "/assets/css/common.css": "hash_css_v1",
-      "/assets/vanilla-i18n/日本語.json": "hash_ja_v1",
-      "/index.html": "hash_idx_v1",
-      "/main.js": "hash_main_v1",
+      "/assets/css/common.css": assetHash("v1:/assets/css/common.css"),
+      "/assets/vanilla-i18n/日本語.json": assetHash("v1:/assets/vanilla-i18n/日本語.json"),
+      "/index.html": assetHash("v1:/index.html"),
+      "/main.js": assetHash("v1:/main.js"),
     },
   });
 
@@ -64,11 +64,11 @@ describe("差分キャッシュ引き継ぎ（release v1 → v2）", () => {
         "/main.js",
       ],
       assetHashes: {
-        "/assets/css/common.css": "hash_css_v1",
-        "/assets/js/new-module.js": "hash_new_v2",
-        "/assets/vanilla-i18n/日本語.json": "hash_ja_v1",
-        "/index.html": "hash_idx_v1",
-        "/main.js": "hash_main_v2",
+        "/assets/css/common.css": assetHash("v1:/assets/css/common.css"),
+        "/assets/js/new-module.js": assetHash("v2:/assets/js/new-module.js"),
+        "/assets/vanilla-i18n/日本語.json": assetHash("v1:/assets/vanilla-i18n/日本語.json"),
+        "/index.html": assetHash("v1:/index.html"),
+        "/main.js": assetHash("v2:/main.js"),
       },
     });
 
@@ -112,8 +112,8 @@ describe("差分キャッシュ引き継ぎ（release v1 → v2）", () => {
       revision: "rev000000002",
       assets: ["/index.html", "/main.js"],
       assetHashes: {
-        "/index.html": "hash_idx_v2",
-        "/main.js": "hash_main_v2",
+        "/index.html": assetHash("v2:/index.html"),
+        "/main.js": assetHash("v2:/main.js"),
       },
     });
     const sw2 = loadServiceWorker({
@@ -139,8 +139,8 @@ describe("差分キャッシュ引き継ぎ（release v1 → v2）", () => {
       revision: "rev000000002",
       assets: ["/index.html", "/main.js"],
       assetHashes: {
-        "/index.html": "hash_idx_v1",
-        "/main.js": "hash_main_v1",
+        "/index.html": assetHash("v1:/index.html"),
+        "/main.js": assetHash("v1:/main.js"),
       },
     });
     const sw2 = loadServiceWorker({
@@ -169,10 +169,10 @@ describe("オンデマンドアセット（onDemandAssets）", () => {
       "/assets/images/flags/emoji_u1f1fa_1f1f8.svg",
     ],
     assetHashes: {
-      "/index.html": "hash_idx_v1",
-      "/currencies/index.html": "hash_cur_v1",
-      "/assets/images/flags/emoji_u1f1ef_1f1f5.svg": "hash_jp_v1",
-      "/assets/images/flags/emoji_u1f1fa_1f1f8.svg": "hash_us_v1",
+      "/index.html": assetHash("v1:/index.html"),
+      "/currencies/index.html": assetHash("v1:/currencies/index.html"),
+      "/assets/images/flags/emoji_u1f1ef_1f1f5.svg": assetHash("v1:/assets/images/flags/emoji_u1f1ef_1f1f5.svg"),
+      "/assets/images/flags/emoji_u1f1fa_1f1f8.svg": assetHash("v1:/assets/images/flags/emoji_u1f1fa_1f1f8.svg"),
     },
   });
 
@@ -209,10 +209,10 @@ describe("オンデマンドアセット（onDemandAssets）", () => {
         "/assets/images/flags/emoji_u1f1fa_1f1f8.svg",
       ],
       assetHashes: {
-        "/index.html": "hash_idx_v1",
-        "/currencies/index.html": "hash_cur_v1",
-        "/assets/images/flags/emoji_u1f1ef_1f1f5.svg": "hash_jp_v1",
-        "/assets/images/flags/emoji_u1f1fa_1f1f8.svg": "hash_us_v2",
+        "/index.html": assetHash("v1:/index.html"),
+        "/currencies/index.html": assetHash("v1:/currencies/index.html"),
+        "/assets/images/flags/emoji_u1f1ef_1f1f5.svg": assetHash("v1:/assets/images/flags/emoji_u1f1ef_1f1f5.svg"),
+        "/assets/images/flags/emoji_u1f1fa_1f1f8.svg": assetHash("v2:/assets/images/flags/emoji_u1f1fa_1f1f8.svg"),
       },
     });
 
@@ -250,10 +250,10 @@ describe("オンデマンドアセット（onDemandAssets）", () => {
         "/assets/images/flags/emoji_u1f1fa_1f1f8.svg",
       ],
       assetHashes: {
-        "/index.html": "hash_idx_v1",
-        "/currencies/index.html": "hash_cur_v1",
-        "/assets/images/flags/emoji_u1f1ef_1f1f5.svg": "hash_jp_v1",
-        "/assets/images/flags/emoji_u1f1fa_1f1f8.svg": "hash_us_v2",
+        "/index.html": assetHash("v1:/index.html"),
+        "/currencies/index.html": assetHash("v1:/currencies/index.html"),
+        "/assets/images/flags/emoji_u1f1ef_1f1f5.svg": assetHash("v1:/assets/images/flags/emoji_u1f1ef_1f1f5.svg"),
+        "/assets/images/flags/emoji_u1f1fa_1f1f8.svg": assetHash("v2:/assets/images/flags/emoji_u1f1fa_1f1f8.svg"),
       },
     });
 
