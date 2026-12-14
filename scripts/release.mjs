@@ -54,8 +54,10 @@ if (git(["rev-parse", "main"], { capture: true }) !== git(["rev-parse", "origin/
 // `npm run sw:generate`（node scripts/generate-sw-manifest.js）と等価
 execFileSync(process.execPath, ["scripts/generate-sw-manifest.js"], { stdio: "inherit" });
 
-if (git(["status", "--porcelain", "--", MANIFEST], { capture: true }) !== "") {
-  git(["add", MANIFEST]);
+// Windows（core.autocrlf=true）では改行コード差分だけで status に出る場合があるため、
+// ステージ後に実差分の有無を判定してからコミットする
+git(["add", MANIFEST]);
+if (!gitSucceeds(["diff", "--cached", "--quiet", "--", MANIFEST])) {
   git([
     "commit",
     "-m", "sw-manifest.js を再生成 (release)",
