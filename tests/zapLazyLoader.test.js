@@ -1,7 +1,5 @@
 // assets/js/zapLazyLoader.js の単体テスト（Issue #95）
 // 実行: npm test （Node 標準の node --test を使用、追加の依存なし）
-//
-// DOM は使わず、Node 組み込みの EventTarget / Event で最小限のボタンと document を模擬する。
 
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,49 +9,11 @@ import {
   redispatchDeferredButtonClick,
   setupLazyLoadedZapButton,
 } from "../assets/js/zapLazyLoader.js";
+import { FakeButton, createFakeDocument as createBaseFakeDocument, deferred, flushMacrotasks } from "./helpers/fakeDom.js";
 
 // ---- テスト用ヘルパー ----
 
-class FakeButton extends EventTarget {
-  constructor() {
-    super();
-    this.attributes = new Map();
-  }
-
-  setAttribute(name, value) {
-    this.attributes.set(name, String(value));
-  }
-
-  getAttribute(name) {
-    return this.attributes.has(name) ? this.attributes.get(name) : null;
-  }
-
-  hasAttribute(name) {
-    return this.attributes.has(name);
-  }
-
-  removeAttribute(name) {
-    this.attributes.delete(name);
-  }
-
-  click() {
-    const event = new Event("click", { cancelable: true });
-    this.dispatchEvent(event);
-    return event;
-  }
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-const flush = () => new Promise((resolve) => setImmediate(resolve));
+const flush = flushMacrotasks;
 
 // ライブラリ本体のクリックハンドラー（遅延読み込み後に登録される想定）を記録する
 function attachLibraryHandler(button) {
@@ -66,7 +26,7 @@ function setupButton({ ensureReady, button = new FakeButton() } = {}) {
   const redispatched = [];
   const errors = [];
   setupLazyLoadedZapButton(button, ensureReady, {
-    // 実際は setTimeout(0) で click() するが、テストでは同期で再発火させて順序を確定させる
+    // 実際はマイクロタスクで click() するが、テストでは同期で再発火させて順序を確定させる
     redispatch: (target) => {
       redispatched.push(target);
       target.click();
@@ -77,26 +37,8 @@ function setupButton({ ensureReady, button = new FakeButton() } = {}) {
 }
 
 function createFakeDocument() {
-  const scripts = [];
-  const doc = {
-    head: {
-      appendChild(script) {
-        scripts.push(script);
-      },
-    },
-    createElement(tagName) {
-      assert.equal(tagName, "script");
-      const script = {
-        dataset: {},
-        removed: false,
-        remove() {
-          this.removed = true;
-        },
-      };
-      return script;
-    },
-  };
-  return { doc, scripts };
+  const { doc, appended } = createBaseFakeDocument();
+  return { doc, scripts: appended };
 }
 
 // ---- setupLazyLoadedZapButton ----

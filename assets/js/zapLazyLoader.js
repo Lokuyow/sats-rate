@@ -161,11 +161,64 @@ export function redispatchDeferredButtonClick(button, schedule = (callback) => q
   });
 }
 
-// 初回クリックを横取りしてライブラリを読み込み、読み込み後に同じクリックを再発火する。
-// - 既に初期化済みの場合は同期でパススルーし、不要な DOM 操作と再発火を省く
-// - 読み込み中のクリックは握りつぶす（多重ロード・多重再発火の防止）
-// - 失敗時はリスナーを残し、次のクリックで再試行する
-// - 成功後はリスナーを外し、以降のクリックはライブラリ側のハンドラーに任せる
+// ボタンへのホバー・フォーカス・タッチ開始を「これから押されそう」という合図として扱う
+const INTENT_EVENTS = Object.freeze(["pointerenter", "focus", "touchstart"]);
+
+/**
+ * いずれかの操作意図イベントが最初に起きたときに一度だけ callback を呼ぶ。
+ * @param {EventTarget} target
+ * @param {() => void} callback
+ * @returns {() => void} まだ発火していないリスナーを外す関数
+ */
+export function listenForFirstIntent(target, callback) {
+  let fired = false;
+
+  const dispose = () => {
+    for (const eventName of INTENT_EVENTS) {
+      target.removeEventListener(eventName, handleIntent);
+    }
+  };
+
+  function handleIntent() {
+    if (fired) {
+      return;
+    }
+    fired = true;
+    dispose();
+    callback();
+  }
+
+  for (const eventName of INTENT_EVENTS) {
+    target.addEventListener(eventName, handleIntent, { passive: true });
+  }
+
+  return dispose;
+}
+
+const ButtonState = Object.freeze({
+  IDLE: "idle",
+  LOADING: "loading",
+  READY: "ready",
+});
+
+/**
+ * @typedef {object} LazyZapButtonOptions
+ * @property {(button: HTMLElement) => void} [redispatch] 読み込み完了後にクリックを再発火する処理
+ * @property {(error: unknown) => void} [onError] 読み込み失敗時の通知
+ * @property {() => boolean} [isReady] ライブラリが初期化済みかを同期で返す（true なら横取りせず素通しする）
+ * @property {() => void} [onIntent] 最初の操作意図（ホバー等）で一度だけ呼ばれる。preconnect 用
+ */
+
+/**
+ * 初回クリックを横取りしてライブラリを読み込み、読み込み後に同じクリックを再発火する。
+ * - 既に初期化済み（isReady）なら横取りせず、そのままライブラリのハンドラーに渡す
+ * - 読み込み中のクリックは握りつぶす（多重ロード・多重再発火の防止）
+ * - 失敗時はリスナーを残し、次のクリックで再試行する
+ * - 成功後はリスナーを外し、aria-busy を解除してから再発火する
+ * @param {HTMLElement | null} button
+ * @param {() => Promise<void>} ensureReady
+ * @param {LazyZapButtonOptions} [options]
+ */
 export function setupLazyLoadedZapButton(button, ensureReady, options = {}) {
   if (!button) {
     return;
@@ -174,72 +227,54 @@ export function setupLazyLoadedZapButton(button, ensureReady, options = {}) {
   const {
     redispatch = redispatchDeferredButtonClick,
     onError = (error) => console.error("Failed to initialize Zap library:", error),
-    isReady = null,
+    isReady = () => false,
     onIntent = null,
   } = options;
-  const INTENT_EVENTS = ["pointerenter", "focus", "touchstart"];
-  let state = "idle"; // idle | loading | ready
-  let intentTriggered = false;
+  let state = ButtonState.IDLE;
+  const disposeIntentListener = typeof onIntent === "function" ? listenForFirstIntent(button, onIntent) : () => {};
 
-  const cleanupIntentListeners = () => {
-    if (typeof onIntent !== "function") {
-      return;
-    }
-    for (const eventName of INTENT_EVENTS) {
-      button.removeEventListener(eventName, handleIntent);
-    }
+  const markReady = () => {
+    state = ButtonState.READY;
+    disposeIntentListener();
+    button.removeEventListener("click", handleClick, { capture: true });
   };
 
-  const handleIntent = () => {
-    if (intentTriggered || state === "ready") {
-      return;
-    }
-    intentTriggered = true;
-    cleanupIntentListeners();
-    onIntent();
-  };
-
-  if (typeof onIntent === "function") {
-    for (const eventName of INTENT_EVENTS) {
-      button.addEventListener(eventName, handleIntent, { passive: true, once: true });
-    }
-  }
-
-  const handleClick = async (event) => {
-    if (state === "ready") {
+  async function handleClick(event) {
+    if (state === ButtonState.READY) {
       return;
     }
 
-    if (state === "idle" && typeof isReady === "function" && isReady()) {
-      state = "ready";
-      cleanupIntentListeners();
-      button.removeEventListener("click", handleClick, { capture: true });
+    if (state === ButtonState.IDLE && isReady()) {
+      markReady();
       return;
     }
 
     event.preventDefault();
     event.stopImmediatePropagation();
 
-    if (state === "loading") {
+    if (state === ButtonState.LOADING) {
       return;
     }
 
-    state = "loading";
+    state = ButtonState.LOADING;
     button.setAttribute("aria-busy", "true");
 
+    let loaded = false;
     try {
       await ensureReady();
-      state = "ready";
-      cleanupIntentListeners();
-      button.removeEventListener("click", handleClick, { capture: true });
-      redispatch(button);
+      loaded = true;
     } catch (error) {
-      state = "idle";
+      state = ButtonState.IDLE;
       onError(error);
     } finally {
       button.removeAttribute("aria-busy");
     }
-  };
+
+    if (loaded) {
+      markReady();
+      redispatch(button);
+    }
+  }
 
   button.addEventListener("click", handleClick, { capture: true });
 }

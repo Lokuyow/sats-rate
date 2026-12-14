@@ -11,82 +11,11 @@ import {
   redispatchDeferredButtonClick,
   setupLazyLoadedZapButton,
 } from "../assets/js/zapLazyLoader.js";
-
-class FakeButton extends EventTarget {
-  constructor() {
-    super();
-    this.attributes = new Map();
-    this.ariaBusyOps = 0;
-  }
-
-  setAttribute(name, value) {
-    if (name === "aria-busy") {
-      this.ariaBusyOps += 1;
-    }
-    this.attributes.set(name, String(value));
-  }
-
-  getAttribute(name) {
-    return this.attributes.has(name) ? this.attributes.get(name) : null;
-  }
-
-  hasAttribute(name) {
-    return this.attributes.has(name);
-  }
-
-  removeAttribute(name) {
-    if (name === "aria-busy") {
-      this.ariaBusyOps += 1;
-    }
-    this.attributes.delete(name);
-  }
-
-  click() {
-    const event = new Event("click", { cancelable: true });
-    this.dispatchEvent(event);
-    return event;
-  }
-}
-
-function createFakeHeadDocument({ existingPreconnectOrigins = [] } = {}) {
-  const appended = [];
-  const existingSet = new Set(existingPreconnectOrigins);
-  const doc = {
-    head: {
-      querySelector(selector) {
-        const match = selector.match(/^link\[rel="preconnect"\]\[href="([^"]+)"\]$/);
-        if (match && existingSet.has(match[1])) {
-          return { rel: "preconnect", href: match[1] };
-        }
-        return null;
-      },
-      appendChild(element) {
-        appended.push(element);
-        if (element.rel === "preconnect" && element.href) {
-          existingSet.add(element.href);
-        }
-      },
-    },
-    createElement(tagName) {
-      return {
-        tagName,
-        dataset: {},
-        removed: false,
-        remove() {
-          this.removed = true;
-        },
-      };
-    },
-  };
-  return { doc, appended };
-}
-
-const flushMicrotasks = () => new Promise((resolve) => queueMicrotask(resolve));
-const flushMacrotasks = () => new Promise((resolve) => setImmediate(resolve));
+import { FakeButton, createFakeDocument, flushMacrotasks, flushMicrotasks } from "./helpers/fakeDom.js";
 
 describe("createExternalScriptLoader（Step 2 最適化）", () => {
   test("fetchPriority='high' を設定し、onload/onerror 後にハンドラー参照を解放する", async () => {
-    const { doc, appended } = createFakeHeadDocument();
+    const { doc, appended } = createFakeDocument();
     const loadScript = createExternalScriptLoader(doc);
 
     const okPromise = loadScript("https://cdn.jsdelivr.net/npm/nostr-zap@1", "nostr-zap");
@@ -110,7 +39,7 @@ describe("createExternalScriptLoader（Step 2 最適化）", () => {
 
 describe("createOriginPreconnector", () => {
   test("同一オリジンへの preconnect は初回のみ link 要素を追加し、crossOrigin を付けない", () => {
-    const { doc, appended } = createFakeHeadDocument();
+    const { doc, appended } = createFakeDocument();
     const preconnectOrigin = createOriginPreconnector(doc);
 
     assert.equal(preconnectOrigin(ZAP_SCRIPT_URLS.zap), true);
@@ -123,7 +52,7 @@ describe("createOriginPreconnector", () => {
   });
 
   test("既存の preconnect link がある場合や不正 URL・head 不在時は安全にスキップする", () => {
-    const { doc, appended } = createFakeHeadDocument({
+    const { doc, appended } = createFakeDocument({
       existingPreconnectOrigins: ["https://cdn.jsdelivr.net"],
     });
     const preconnectOrigin = createOriginPreconnector(doc);
@@ -235,7 +164,7 @@ describe("setupLazyLoadedZapButton（onIntent と isReady パススルー）", (
   });
 
   test("準備済み（isReady=true）なら別ボタン初回クリックも aria-busy・preventDefault・再発火なしで同期パススルーする", async () => {
-    const { doc, appended } = createFakeHeadDocument();
+    const { doc, appended } = createFakeDocument();
     const preconnectOrigin = createOriginPreconnector(doc);
     const win = {};
     let loadCalls = 0;
