@@ -179,10 +179,27 @@ async function updateLightningUiPlaceholder() {
     return;
   }
 
-  const storedLightningAddress = window.localStorage.getItem("POS:LnAddress") ?? "";
-  const noAddressMessage = window.vanilla_i18n_instance?.translate("lightningAddress.errors.noAddressSet") || "";
-  lightningAddressOutput.value = storedLightningAddress || noAddressMessage;
+  let storedLightningAddress = window.localStorage.getItem("POS:LnAddress") ?? "";
   showInvoiceButton.disabled = !storedLightningAddress;
+  if (storedLightningAddress) {
+    lightningAddressOutput.value = storedLightningAddress;
+    return;
+  }
+
+  const i18n = window.vanilla_i18n_instance;
+  if (i18n?.ready && !i18n.isReady) {
+    await i18n.ready;
+  }
+
+  storedLightningAddress = window.localStorage.getItem("POS:LnAddress") ?? "";
+  showInvoiceButton.disabled = !storedLightningAddress;
+  if (storedLightningAddress) {
+    lightningAddressOutput.value = storedLightningAddress;
+    return;
+  }
+
+  const noAddressMessage = i18n?.translate("lightningAddress.errors.noAddressSet") || "ライトニングアドレス未設定";
+  lightningAddressOutput.value = noAddressMessage;
 }
 
 function setupLazyLoadedZapHandlers() {
@@ -400,11 +417,12 @@ function getUpdateButtonElements() {
 }
 
 function getTranslatedUpdateButtonText(translationKey, fallbackText) {
-  if (!window.vanilla_i18n_instance || !window.vanilla_i18n_instance._translationData) {
+  const i18n = window.vanilla_i18n_instance;
+  if (!i18n || (!i18n.isReady && !i18n._translationData)) {
     return fallbackText;
   }
 
-  return window.vanilla_i18n_instance.translate(translationKey) || fallbackText;
+  return i18n.translate(translationKey) || fallbackText;
 }
 
 function updateUpdateButtonState(isUpdateReady, isBusy = isServiceWorkerUpdateBusy) {
@@ -423,6 +441,15 @@ function updateUpdateButtonState(isUpdateReady, isBusy = isServiceWorkerUpdateBu
 
   if (spinnerWrapper) {
     spinnerWrapper.style.display = isBusy ? "block" : "none";
+  }
+
+  const i18n = window.vanilla_i18n_instance;
+  if (i18n && !i18n.isReady && i18n.ready) {
+    void i18n.ready.then(() => {
+      if (label.getAttribute("vanilla-i18n") === translationKey) {
+        label.textContent = getTranslatedUpdateButtonText(translationKey, fallbackText);
+      }
+    });
   }
 }
 
@@ -1174,3 +1201,5 @@ function setupLazyLoadedPosDialogHandlers() {
 window.satsRate = {
   calculateValues,
 };
+
+export { updateLightningUiPlaceholder, getTranslatedUpdateButtonText, updateUpdateButtonState };
