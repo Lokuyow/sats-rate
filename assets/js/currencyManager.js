@@ -199,6 +199,8 @@ export class CurrencyManager {
   updateCurrencyInputs(selectedCurrencies) {
     const container = document.querySelector(".currency-inputs-container");
     container.innerHTML = "";
+    const batchFragment = document.createDocumentFragment();
+    const inputElementMap = new Map();
     let renderedRows = 0;
 
     selectedCurrencies.forEach((currency) => {
@@ -207,11 +209,21 @@ export class CurrencyManager {
         return;
       }
 
-      container.appendChild(currencyInputField);
+      const inputElement =
+        currencyInputField.querySelector?.("input.currency-input") ??
+        currencyInputField.children?.find?.((child) => child.tagName === "INPUT") ??
+        currencyInputField.children?.[1];
+      if (inputElement) {
+        inputElementMap.set(currency, inputElement);
+      }
+
+      batchFragment.appendChild(currencyInputField);
       renderedRows += 1;
     });
 
+    container.appendChild(batchFragment);
     container.style.gridTemplateRows = `repeat(${renderedRows}, 1fr)`;
+    return inputElementMap;
   }
 
   createCurrencyInputField(currency) {
@@ -280,9 +292,6 @@ export class CurrencyManager {
     input.type = "text";
     input.id = currency;
     input.setAttribute("aria-label", `Amount of ${currencyDisplay}`);
-    input.addEventListener("input", () => {
-      window.satsRate?.calculateValues(currency);
-    });
     input.inputMode = "decimal";
 
     // 右側のボタン（コピー）
