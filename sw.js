@@ -77,7 +77,8 @@ self.addEventListener(
     void ev.respondWith(
       (async () => {
         const url = new URL(ev.request.url);
-        if (url.origin !== location.origin) {
+        // Only GET requests may be answered from (or written to) the cache.
+        if (url.origin !== location.origin || ev.request.method !== "GET") {
           return fetch(ev.request);
         }
 
@@ -106,7 +107,14 @@ self.addEventListener(
           return cacheResponse;
         }
 
-        return fetch(ev.request);
+        // Backfill assets that were missed during install so they work offline
+        // afterwards. Redirected responses are skipped because browsers reject
+        // them when reused for navigations.
+        const networkResponse = await fetch(ev.request);
+        if (networkResponse.ok && !networkResponse.redirected) {
+          ev.waitUntil(cache.put(cacheKey, networkResponse.clone()).catch(() => {}));
+        }
+        return networkResponse;
       })()
     )
 );
