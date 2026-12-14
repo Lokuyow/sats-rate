@@ -5,13 +5,30 @@
 import { showNotification } from "./notification.js";
 
 let ogpGeneratorModulePromise = null;
+let isSharingResults = false;
+let isSharingSite = false;
+let lastUploadedOgp = null;
+const delegatedCurrencyContainers = new WeakSet();
 
 function getOgpGeneratorModule() {
     if (!ogpGeneratorModulePromise) {
-        ogpGeneratorModulePromise = import("./ogpGenerator.js");
+        ogpGeneratorModulePromise = import("./ogpGenerator.js").catch((error) => {
+            ogpGeneratorModulePromise = null;
+            throw error;
+        });
     }
 
     return ogpGeneratorModulePromise;
+}
+
+/**
+ * テスト用にモジュール内部状態を初期化する
+ */
+export function resetClipboardShareState() {
+    ogpGeneratorModulePromise = null;
+    isSharingResults = false;
+    isSharingSite = false;
+    lastUploadedOgp = null;
 }
 
 // -----------------------------------------------------
@@ -51,31 +68,20 @@ function getSiteUrl() {
  * @param {Event} event - イベントオブジェクト
  * @param {string} align - 通知の配置
  */
-export function copyToClipboard(text, event, align = "right") {
-    // Secure context check (HTTPS or localhost)
-    if (!isSecureContext) {
-        fallbackCopyToClipboard(text, event);
-        return;
-    }
-
-    navigator.clipboard
-        .writeText(text)
-        .then(() => {
-            const message = window.vanilla_i18n_instance.translate("showNotification.copy");
-            showNotification(message, event, align);
-        })
-        .catch((err) => {
-            console.error("Failed to copy to clipboard", err);
-            fallbackCopyToClipboard(text, event);
-        });
-}
-
 /**
- * フォールバック: 非セキュアコンテキスト用コピー
+ * フォールバック: textarea と execCommand("copy") でクリップボードへコピー
  * @param {string} text - コピーするテキスト
  * @param {Event} event - イベントオブジェクト
+ * @param {object} [options]
+ * @param {string} [options.align="right"] - 通知の配置
+ * @param {string} [options.noticeKey="showNotification.copy"] - 通知メッセージキー
+ * @param {string} [options.errorLabel="Fallback copy failed:"] - エラーログ接頭辞
  */
-function fallbackCopyToClipboard(text, event) {
+function copyTextWithExecCommandFallback(
+    text,
+    event,
+    { align = "right", noticeKey = "showNotification.copy", errorLabel = "Fallback copy failed:" } = {}
+) {
     const textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.style.position = "fixed";
@@ -86,13 +92,38 @@ function fallbackCopyToClipboard(text, event) {
     try {
         textarea.select();
         document.execCommand("copy");
-        const message = window.vanilla_i18n_instance.translate("showNotification.copy");
-        showNotification(message, event);
+        const message = window.vanilla_i18n_instance.translate(noticeKey);
+        showNotification(message, event, align);
     } catch (err) {
-        console.error("Fallback copy failed:", err);
+        console.error(errorLabel, err);
     } finally {
         document.body.removeChild(textarea);
     }
+}
+
+/**
+ * テキストをクリップボードにコピー
+ * @param {string} text - コピーするテキスト
+ * @param {Event} event - イベントオブジェクト
+ * @param {string} align - 通知の配置
+ */
+export function copyToClipboard(text, event, align = "right") {
+    // Secure context check (HTTPS or localhost)
+    if (!globalThis.isSecureContext || !navigator.clipboard?.writeText) {
+        copyTextWithExecCommandFallback(text, event, { align });
+        return;
+    }
+
+    return navigator.clipboard
+        .writeText(text)
+        .then(() => {
+            const message = window.vanilla_i18n_instance.translate("showNotification.copy");
+            showNotification(message, event, align);
+        })
+        .catch((err) => {
+            console.error("Failed to copy to clipboard", err);
+            copyTextWithExecCommandFallback(text, event, { align });
+        });
 }
 
 /**
@@ -101,6 +132,9 @@ function fallbackCopyToClipboard(text, event) {
  */
 export async function readFromClipboard() {
     try {
+        if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+            return null;
+        }
         return await navigator.clipboard.readText();
     } catch (error) {
         console.error("Failed to read from clipboard:", error);
@@ -113,45 +147,94 @@ export async function readFromClipboard() {
 // -----------------------------------------------------
 
 /**
- * 通貨ボタンのイベントリスナーを設定
+ * クリックイベントから通貨ボタン要素（コピー／ペースト）を特定する
+ * @param {Event} event
+ * @param {Element} container
+ * @returns {Element|null}
+ */
+function findCurrencyButtonTarget(event, container) {
+    const rawTarget = event?.target;
+    const elementTarget = rawTarget?.closest ? rawTarget : rawTarget?.parentElement;
+    const button = elementTarget?.closest?.(".currency-icons, .currency-units");
+    if (!button || (container?.contains && !container.contains(button))) {
+        return null;
+    }
+    return button;
+}
+
+/**
+ * 通貨ボタン（コピー／ペースト）のクリック処理を実行する
+ * @param {Element} button
+ * @param {Event} event
+ * @param {object} [options]
+ * @param {function} [options.getLocaleSeparators]
+ * @param {string} [options.selectedLocale]
+ * @param {function} [options.pasteHandler]
+ */
+export function handleCurrencyButtonClick(
+    button,
+    event,
+    { getLocaleSeparators, selectedLocale, pasteHandler } = {}
+) {
+    const currency = button?.dataset?.currency;
+    if (!currency) {
+        return false;
+    }
+
+    if (button.id?.startsWith("copy-")) {
+        copySingleCurrencyToClipboard(button, event, getLocaleSeparators, selectedLocale);
+        return true;
+    }
+
+    if (button.id?.startsWith("paste-") && typeof pasteHandler === "function") {
+        return pasteHandler(currency);
+    }
+
+    return false;
+}
+
+/**
+ * 通貨ボタンのイベントリスナーを設定（コンテナ上のイベント委譲 1 本）
  * @param {string[]} selectedCurrencies - 選択された通貨の配列
  * @param {function} getLocaleSeparators - ロケール区切り文字取得関数
  * @param {string} selectedLocale - 選択されたロケール
  * @param {function} pasteHandler - ペーストハンドラー関数
+ * @param {Element|null} [container] - 委譲先コンテナ
  */
 export function setupEventListenersForCurrencyButtons(
     selectedCurrencies,
     getLocaleSeparators,
     selectedLocale,
-    pasteHandler
+    pasteHandler,
+    container = document.querySelector(".currency-inputs-container")
 ) {
-    selectedCurrencies.forEach((currency) => {
-        // コピーイベントリスナーの設定
-        const copyButton = document.getElementById("copy-" + currency);
-        if (copyButton) {
-            copyButton.addEventListener("click", function (event) {
-                copySingleCurrencyToClipboard(event, getLocaleSeparators, selectedLocale);
-            });
+    if (!container || delegatedCurrencyContainers.has(container)) {
+        return;
+    }
+
+    delegatedCurrencyContainers.add(container);
+    container.addEventListener("click", (event) => {
+        const button = findCurrencyButtonTarget(event, container);
+        if (!button) {
+            return;
         }
 
-        // ペーストイベントリスナーの設定
-        const pasteButton = document.getElementById("paste-" + currency);
-        if (pasteButton) {
-            pasteButton.addEventListener("click", function () {
-                pasteHandler(currency);
-            });
-        }
+        handleCurrencyButtonClick(button, event, {
+            getLocaleSeparators,
+            selectedLocale,
+            pasteHandler,
+        });
     });
 }
 
 /**
  * 単一通貨をクリップボードにコピー
+ * @param {Element} target - コピーボタン要素
  * @param {Event} event - クリックイベント
  * @param {function} getLocaleSeparators - ロケール区切り文字取得関数
  * @param {string} selectedLocale - 選択されたロケール
  */
-function copySingleCurrencyToClipboard(event, getLocaleSeparators, selectedLocale) {
-    const target = event.currentTarget || event.target;
+function copySingleCurrencyToClipboard(target, event, getLocaleSeparators, selectedLocale) {
     const currency = target?.dataset?.currency;
     if (!currency) {
         console.warn("Copy button clicked without currency dataset.");
@@ -166,13 +249,28 @@ function copySingleCurrencyToClipboard(event, getLocaleSeparators, selectedLocal
 
     const inputValue = inputElement.value;
     const separators = getLocaleSeparators(selectedLocale);
-    const sanitizedValue = inputValue.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "");
+    const sanitizedValue = separators.groupSeparator
+        ? inputValue.replaceAll(separators.groupSeparator, "")
+        : inputValue;
     copyToClipboard(sanitizedValue, event, "left");
 }
 
 // -----------------------------------------------------
 // Web Share API
 // -----------------------------------------------------
+
+function isAbortError(error) {
+    return error?.name === "AbortError";
+}
+
+function buildOgpCacheKey(lastUpdatedField, baseNormalized, outputData, lastUpdatedTimestamp) {
+    return JSON.stringify({
+        baseKey: lastUpdatedField,
+        baseNormalized,
+        outputData,
+        timestamp: lastUpdatedTimestamp,
+    });
+}
 
 /**
  * Web Share APIで共有（OGP画像生成付き）
@@ -183,6 +281,7 @@ function copySingleCurrencyToClipboard(event, getLocaleSeparators, selectedLocal
  * @param {string} options.selectedLocale - 選択されたロケール
  * @param {number} options.lastUpdatedTimestamp - 最終更新タイムスタンプ
  * @param {function} options.getLocaleSeparators - ロケール区切り文字取得関数
+ * @param {function} [options.loadOgpGeneratorModule] - テスト用 OGP モジュールローダー
  * @param {Event} event - イベントオブジェクト
  */
 export async function shareViaWebAPIEvent(options, event) {
@@ -193,53 +292,80 @@ export async function shareViaWebAPIEvent(options, event) {
         selectedLocale,
         lastUpdatedTimestamp,
         getLocaleSeparators,
+        loadOgpGeneratorModule = getOgpGeneratorModule,
     } = options;
 
     // イベント伝播を防止
     if (event) {
-        event.preventDefault();
-        event.stopPropagation();
+        event.preventDefault?.();
+        event.stopPropagation?.();
     }
 
-    try {
-        const { generateAndUploadOgpImage, prepareOgpData } = await getOgpGeneratorModule();
+    if (isSharingResults) {
+        return;
+    }
 
-        // OGP画像を生成してR2にアップロード
-        const { baseNormalized, outputData } = prepareOgpData(
-            lastUpdatedField,
-            selectedCurrencies,
-            parseInput,
-            selectedLocale
-        );
-        const imgId = await generateAndUploadOgpImage(
-            lastUpdatedField,
-            baseNormalized,
-            outputData,
-            lastUpdatedTimestamp
-        );
-        const queryParams = generateQueryStringFromValues(
-            lastUpdatedField,
-            selectedCurrencies,
-            getLocaleSeparators,
-            selectedLocale,
-            parseInput,
-            imgId
-        );
-        shareViaWebAPI(queryParams, event);
-    } catch (error) {
-        console.error("Failed to generate OGP image:", error);
-        console.error("Error stack:", error.stack);
-        alert(window.vanilla_i18n_instance?.translate("alerts.ogpGenerationFailed") || "共有リンク用画像の生成に失敗しました。");
-        // フォールバック: img_idなしで共有
-        const queryParams = generateQueryStringFromValues(
-            lastUpdatedField,
-            selectedCurrencies,
-            getLocaleSeparators,
-            selectedLocale,
-            parseInput,
-            null
-        );
-        shareViaWebAPI(queryParams, event);
+    isSharingResults = true;
+    try {
+        let queryParams;
+        try {
+            const { generateAndUploadOgpImage, prepareOgpData } = await loadOgpGeneratorModule();
+
+            // OGP画像を生成してR2にアップロード（同一内容の連続共有時は既存 img_id を再利用）
+            const { baseNormalized, outputData } = prepareOgpData(
+                lastUpdatedField,
+                selectedCurrencies,
+                parseInput,
+                selectedLocale
+            );
+            const cacheKey = buildOgpCacheKey(
+                lastUpdatedField,
+                baseNormalized,
+                outputData,
+                lastUpdatedTimestamp
+            );
+
+            let imgId;
+            if (lastUploadedOgp && lastUploadedOgp.key === cacheKey) {
+                imgId = lastUploadedOgp.imgId;
+            } else {
+                imgId = await generateAndUploadOgpImage(
+                    lastUpdatedField,
+                    baseNormalized,
+                    outputData,
+                    lastUpdatedTimestamp
+                );
+                if (imgId) {
+                    lastUploadedOgp = { key: cacheKey, imgId };
+                }
+            }
+
+            queryParams = generateQueryStringFromValues(
+                lastUpdatedField,
+                selectedCurrencies,
+                getLocaleSeparators,
+                selectedLocale,
+                parseInput,
+                imgId
+            );
+        } catch (error) {
+            console.error("Failed to generate OGP image:", error);
+            console.error("Error stack:", error.stack);
+            alert(window.vanilla_i18n_instance?.translate("alerts.ogpGenerationFailed") || "共有リンク用画像の生成に失敗しました。");
+            // フォールバック: img_idなしで共有
+            queryParams = generateQueryStringFromValues(
+                lastUpdatedField,
+                selectedCurrencies,
+                getLocaleSeparators,
+                selectedLocale,
+                parseInput,
+                null
+            );
+        }
+
+        await shareViaWebAPI(queryParams, event);
+    } finally {
+        isSharingResults = false;
     }
 }
 
@@ -247,20 +373,33 @@ export async function shareViaWebAPIEvent(options, event) {
  * サイトをWeb Share APIで共有
  * @param {Event} event - イベントオブジェクト
  */
-export function shareSiteViaWebAPIEvent(event) {
+export async function shareSiteViaWebAPIEvent(event) {
     const siteText = window.vanilla_i18n_instance.translate("shareSite.text");
     const siteUrl = getSiteUrl();
+    const fallbackText = `${siteText}\n${siteUrl}`;
 
-    if (!isSecureContext || !navigator.share) {
+    if (!globalThis.isSecureContext || !navigator.share) {
         // Web Share 非対応時は、コピーの完了通知ではなく非対応の案内を出す（Issue #66）
-        fallbackShareSiteViaClipboard(siteText, siteUrl, event, "alerts.shareNotSupported");
+        fallbackShareViaClipboard(fallbackText, event, "alerts.shareNotSupported");
         return;
     }
 
-    navigator.share({ title: siteText, url: siteUrl }).catch((error) => {
+    if (isSharingSite) {
+        return;
+    }
+
+    isSharingSite = true;
+    try {
+        await navigator.share({ title: siteText, url: siteUrl });
+    } catch (error) {
+        if (isAbortError(error)) {
+            return;
+        }
         console.log("Sharing failed", error);
-        fallbackShareSiteViaClipboard(siteText, siteUrl, event);
-    });
+        fallbackShareViaClipboard(fallbackText, event);
+    } finally {
+        isSharingSite = false;
+    }
 }
 
 /**
@@ -279,21 +418,26 @@ export function copySiteToClipboardEvent(event) {
  * @param {string} queryParams - クエリパラメータ
  * @param {Event} event - イベントオブジェクト
  */
-function shareViaWebAPI(queryParams, event) {
+async function shareViaWebAPI(queryParams, event) {
     const shareUrl = `${SITE_URL}${queryParams}`;
 
-    if (!isSecureContext || !navigator.share) {
+    if (!globalThis.isSecureContext || !navigator.share) {
         // Web Share 非対応時は、コピーの完了通知ではなく非対応の案内を出す（Issue #66）
         fallbackShareViaClipboard(shareUrl, event, "alerts.shareNotSupported");
         return;
     }
 
-    navigator.share({
-        url: shareUrl,
-    }).catch((error) => {
+    try {
+        await navigator.share({
+            url: shareUrl,
+        });
+    } catch (error) {
+        if (isAbortError(error)) {
+            return;
+        }
         console.error("Sharing failed", error);
         fallbackShareViaClipboard(shareUrl, event);
-    });
+    }
 }
 
 // -----------------------------------------------------
@@ -301,55 +445,17 @@ function shareViaWebAPI(queryParams, event) {
 // -----------------------------------------------------
 
 /**
- * フォールバック: サイト情報をクリップボードにコピー
- * @param {string} siteText - サイト名
- * @param {string} siteUrl - サイトURL
+ * フォールバック: 共有用テキストをクリップボードにコピー
+ * @param {string} text - コピーするテキスト
  * @param {Event} event - イベントオブジェクト
+ * @param {string} [noticeKey="showNotification.copy"] - 通知メッセージキー
  */
-function fallbackShareSiteViaClipboard(siteText, siteUrl, event, noticeKey = "showNotification.copy") {
-    const textToCopy = `${siteText}\n${siteUrl}`;
-    const textarea = document.createElement("textarea");
-    textarea.value = textToCopy;
-    textarea.style.position = "fixed";
-    textarea.style.left = "-9999px";
-    textarea.style.top = "-9999px";
-    document.body.appendChild(textarea);
-
-    try {
-        textarea.select();
-        document.execCommand("copy");
-        const message = window.vanilla_i18n_instance.translate(noticeKey);
-        showNotification(message, event, "left");
-    } catch (err) {
-        console.error("Fallback share failed:", err);
-    } finally {
-        document.body.removeChild(textarea);
-    }
-}
-
-/**
- * フォールバック: URLをクリップボードにコピー
- * @param {string} url - 共有URL
- * @param {Event} event - イベントオブジェクト
- */
-function fallbackShareViaClipboard(url, event, noticeKey = "showNotification.copy") {
-    const textarea = document.createElement("textarea");
-    textarea.value = url;
-    textarea.style.position = "fixed";
-    textarea.style.left = "-9999px";
-    textarea.style.top = "-9999px";
-    document.body.appendChild(textarea);
-
-    try {
-        textarea.select();
-        document.execCommand("copy");
-        const message = window.vanilla_i18n_instance.translate(noticeKey);
-        showNotification(message, event, "left");
-    } catch (err) {
-        console.error("Fallback share failed:", err);
-    } finally {
-        document.body.removeChild(textarea);
-    }
+function fallbackShareViaClipboard(text, event, noticeKey = "showNotification.copy") {
+    copyTextWithExecCommandFallback(text, event, {
+        align: "left",
+        noticeKey,
+        errorLabel: "Fallback share failed:",
+    });
 }
 
 // -----------------------------------------------------

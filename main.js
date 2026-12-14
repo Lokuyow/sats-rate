@@ -39,7 +39,8 @@ const externalScriptLoaders = new Map();
 let zapButtonReadyPromise = null;
 let zapViewReadyPromise = null;
 let clipboardShareModulePromise = null;
-let clipboardButtonHandlersInitialized = false;
+let clipboardShareModule = null;
+const delegatedClipboardContainers = new WeakSet();
 let posModulePromise = null;
 let posInstancePromise = null;
 let posDialogHandlersInitialized = false;
@@ -83,8 +84,20 @@ function loadExternalScript(url, cacheKey) {
 }
 
 function getClipboardShareModule() {
+  if (clipboardShareModule) {
+    return Promise.resolve(clipboardShareModule);
+  }
+
   if (!clipboardShareModulePromise) {
-    clipboardShareModulePromise = import("./assets/js/clipboardShare.js");
+    clipboardShareModulePromise = import("./assets/js/clipboardShare.js")
+      .then((module) => {
+        clipboardShareModule = module;
+        return module;
+      })
+      .catch((error) => {
+        clipboardShareModulePromise = null;
+        throw error;
+      });
   }
 
   return clipboardShareModulePromise;
@@ -108,60 +121,6 @@ async function getPosInstance() {
   }
 
   return posInstancePromise;
-}
-
-async function ensureClipboardButtonHandlers() {
-  if (clipboardButtonHandlersInitialized) {
-    return getClipboardShareModule();
-  }
-
-  const clipboardShare = await getClipboardShareModule();
-  clipboardShare.setupEventListenersForCurrencyButtons(
-    selectedCurrencies,
-    getLocaleSeparators,
-    selectedLocale,
-    pasteFromClipboardToInput
-  );
-  clipboardButtonHandlersInitialized = true;
-  return clipboardShare;
-}
-
-function fallbackCopyTextToClipboard(text, event, align = "right") {
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.style.position = "fixed";
-  textarea.style.left = "-9999px";
-  textarea.style.top = "-9999px";
-  document.body.appendChild(textarea);
-  textarea.select();
-
-  try {
-    document.execCommand("copy");
-    const message = window.vanilla_i18n_instance.translate("showNotification.copy");
-    showNotification(message, event, align);
-  } catch (err) {
-    console.error("Fallback copy failed:", err);
-  } finally {
-    document.body.removeChild(textarea);
-  }
-}
-
-function copyTextToClipboard(text, event, align = "right") {
-  if (navigator.clipboard && isSecureContext) {
-    navigator.clipboard
-      .writeText(text)
-      .then(() => {
-        const message = window.vanilla_i18n_instance.translate("showNotification.copy");
-        showNotification(message, event, align);
-      })
-      .catch((err) => {
-        console.error("Failed to copy to clipboard", err);
-        fallbackCopyTextToClipboard(text, event, align);
-      });
-    return;
-  }
-
-  fallbackCopyTextToClipboard(text, event, align);
 }
 
 async function ensureZapButtonReady() {
@@ -205,25 +164,6 @@ async function ensureZapViewReady() {
   }
 
   await zapViewReadyPromise;
-}
-
-async function handleClipboardButtonAfterLoad(button, event) {
-  const clipboardShare = await getClipboardShareModule();
-  const currency = button.dataset?.currency;
-
-  if (button.id?.startsWith("copy-") && currency) {
-    const inputElement = document.getElementById(currency);
-    if (inputElement) {
-      const separators = getLocaleSeparators(selectedLocale);
-      const sanitizedValue = inputElement.value.replace(new RegExp(`\\${separators.groupSeparator}`, "g"), "");
-      clipboardShare.copyToClipboard(sanitizedValue, event, "left");
-    }
-    return;
-  }
-
-  if (button.id?.startsWith("paste-") && currency) {
-    await pasteFromClipboardToInput(currency);
-  }
 }
 
 async function updateLightningUiPlaceholder() {
@@ -1012,54 +952,161 @@ function changeBackgroundColorFromId(id) {
   targetInput.classList.add("last-input-field");
 }
 
-function setupLazyLoadedClipboardHandlers() {
-  document.querySelectorAll(".currency-icons, .currency-units").forEach((button) => {
-    button.addEventListener(
-      "click",
-      async (event) => {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        const preservedEvent = {
-          pageX: event.pageX,
-          pageY: event.pageY,
-        };
-        await ensureClipboardButtonHandlers();
-        await handleClipboardButtonAfterLoad(button, preservedEvent);
-      },
-      { once: true, capture: true }
-    );
-  });
+function findDelegatedCurrencyButton(event, container) {
+  const rawTarget = event?.target;
+  const elementTarget = rawTarget?.closest ? rawTarget : rawTarget?.parentElement;
+  const button = elementTarget?.closest?.(".currency-icons, .currency-units");
+  if (!button || (container?.contains && !container.contains(button))) {
+    return null;
+  }
+  return button;
+}
 
-  const shareResultsButton = document.getElementById("share-results-via-webapi");
-  const shareSiteButton = document.getElementById("share-site-via-webapi");
-  const copySiteButton = document.getElementById("copy-site-to-clipboard");
+export function setupLazyLoadedClipboardHandlers(options = {}) {
+  let localLoadedModule = null;
+  let localInFlightPromise = null;
+  const hasCustomLoader = typeof options.loadClipboardShare === "function";
+  const {
+    container = document.querySelector(".currency-inputs-container"),
+    loadClipboardShare = getClipboardShareModule,
+    getLoadedClipboardShare = hasCustomLoader ? () => localLoadedModule : () => clipboardShareModule,
+    getLocaleSeparators: resolveLocaleSeparators = getLocaleSeparators,
+    getSelectedLocale = () => selectedLocale,
+    pasteHandler = pasteFromClipboardToInput,
+    handleShareViaWebAPI: shareResultsHandler = handleShareViaWebAPI,
+    shareResultsButton = document.getElementById("share-results-via-webapi"),
+    shareSiteButton = document.getElementById("share-site-via-webapi"),
+    copySiteButton = document.getElementById("copy-site-to-clipboard"),
+  } = options;
 
-  shareResultsButton.addEventListener("click", handleShareViaWebAPI);
-  shareSiteButton.addEventListener("click", async (event) => {
-    const clipboardShare = await getClipboardShareModule();
-    clipboardShare.shareSiteViaWebAPIEvent(event);
-  });
-  copySiteButton.addEventListener("click", async (event) => {
-    const clipboardShare = await getClipboardShareModule();
-    clipboardShare.copySiteToClipboardEvent(event);
-  });
+  const resolveClipboardShare = () => {
+    const loadedModule = getLoadedClipboardShare();
+    if (loadedModule) {
+      return Promise.resolve(loadedModule);
+    }
+
+    if (!localInFlightPromise) {
+      localInFlightPromise = Promise.resolve(loadClipboardShare())
+        .then((module) => {
+          if (hasCustomLoader) {
+            localLoadedModule = module;
+          }
+          return module;
+        })
+        .finally(() => {
+          localInFlightPromise = null;
+        });
+    }
+
+    return localInFlightPromise;
+  };
+
+  if (container && !delegatedClipboardContainers.has(container)) {
+    delegatedClipboardContainers.add(container);
+    container.addEventListener("click", (event) => {
+      const button = findDelegatedCurrencyButton(event, container);
+      if (!button) {
+        return;
+      }
+
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const preservedEvent = {
+        pageX: event.pageX,
+        pageY: event.pageY,
+      };
+      const actionOptions = {
+        getLocaleSeparators: resolveLocaleSeparators,
+        selectedLocale: getSelectedLocale(),
+        pasteHandler,
+      };
+
+      const loadedModule = getLoadedClipboardShare();
+      if (loadedModule) {
+        loadedModule.handleCurrencyButtonClick(button, preservedEvent, actionOptions);
+        return;
+      }
+
+      void resolveClipboardShare()
+        .then((clipboardShare) => {
+          clipboardShare.handleCurrencyButtonClick(button, preservedEvent, actionOptions);
+        })
+        .catch((error) => {
+          console.error("Failed to handle currency clipboard action:", error);
+        });
+    });
+  }
+
+  if (shareResultsButton) {
+    shareResultsButton.addEventListener("click", shareResultsHandler);
+  }
+
+  if (shareSiteButton) {
+    shareSiteButton.addEventListener("click", (event) => {
+      const loadedModule = getLoadedClipboardShare();
+      if (loadedModule) {
+        loadedModule.shareSiteViaWebAPIEvent(event);
+        return;
+      }
+
+      void resolveClipboardShare()
+        .then((clipboardShare) => clipboardShare.shareSiteViaWebAPIEvent(event))
+        .catch((error) => {
+          console.error("Failed to share site:", error);
+        });
+    });
+  }
+
+  if (copySiteButton) {
+    copySiteButton.addEventListener("click", (event) => {
+      const loadedModule = getLoadedClipboardShare();
+      if (loadedModule) {
+        loadedModule.copySiteToClipboardEvent(event);
+        return;
+      }
+
+      void resolveClipboardShare()
+        .then((clipboardShare) => clipboardShare.copySiteToClipboardEvent(event))
+        .catch((error) => {
+          console.error("Failed to copy site URL:", error);
+        });
+    });
+  }
 }
 
 // クリップボードから貼り付け
-async function pasteFromClipboardToInput(currency) {
-  const clipboardShare = await getClipboardShareModule();
+export async function pasteFromClipboardToInput(currency, options = {}) {
+  const {
+    loadClipboardShare = getClipboardShareModule,
+    getLoadedClipboardShare = options.loadClipboardShare ? () => null : () => clipboardShareModule,
+    handleInputFormatting: formatInput = handleInputFormatting,
+    calculateValues: recalculateValues = calculateValues,
+  } = options;
+
+  const clipboardShare = getLoadedClipboardShare() || (await loadClipboardShare());
   const clipboardData = await clipboardShare.readFromClipboard();
+  if (clipboardData === null || clipboardData === undefined) {
+    return false;
+  }
+
   const inputElement = document.getElementById(currency);
+  if (!inputElement) {
+    return false;
+  }
+
   inputElement.value = clipboardData;
   lastUpdatedField = currency;
-  handleInputFormatting({ target: inputElement });
-  calculateValues(currency);
+  formatInput({ target: inputElement });
+  recalculateValues(currency);
+  return true;
 }
 
 // Web Share API イベントハンドラー（clipboardShare.jsのラッパー）
 async function handleShareViaWebAPI(event) {
-  const clipboardShare = await getClipboardShareModule();
-  clipboardShare.shareViaWebAPIEvent(
+  event?.preventDefault?.();
+  event?.stopPropagation?.();
+  const clipboardShare = clipboardShareModule || (await getClipboardShareModule());
+  return clipboardShare.shareViaWebAPIEvent(
     {
       lastUpdatedField,
       selectedCurrencies,
