@@ -1,6 +1,31 @@
 /**
+ * ダイアログ外側（背景）のクリックで閉じる
+ * @param {HTMLDialogElement} dialog
+ */
+function closeOnBackdropClick(dialog) {
+  dialog.addEventListener("click", (event) => {
+    const rect = dialog.getBoundingClientRect();
+    const isInDialog =
+      rect.top <= event.clientY &&
+      event.clientY <= rect.bottom &&
+      rect.left <= event.clientX &&
+      event.clientX <= rect.right;
+
+    if (!isInDialog) {
+      dialog.close();
+    }
+  });
+}
+
+/**
  * POS 関連ダイアログ（ライトニングアドレス設定 / インボイス表示）のイベントハンドラを設定する。
  * POS モジュール本体（pos.js / lightning-address.js）は静的インポートせず遅延ロードを維持する。
+ *
+ * @param {object} deps
+ * @param {Document} deps.document
+ * @param {() => Promise<import("./pos.js").Pos>} deps.getPosInstance POS を（必要なら遅延ロードして）取得する
+ * @param {() => import("./pos.js").Pos | null} deps.getLoadedPosInstance ロード済みの POS を同期的に返す（未ロードなら null）
+ * @param {() => void} [deps.updateLightningUiPlaceholder]
  */
 export function setupPosDialogHandlers({
   document,
@@ -41,18 +66,7 @@ export function setupPosDialogHandlers({
     });
 
     // ライトニングアドレスのダイアログの外側をクリックして閉じる
-    lnDialog.addEventListener("click", (event) => {
-      const rect = lnDialog.getBoundingClientRect();
-      const isInDialog =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.bottom &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.right;
-
-      if (!isInDialog) {
-        lnDialog.close();
-      }
-    });
+    closeOnBackdropClick(lnDialog);
 
     // アドレスを設定する（await の前に同期的に preventDefault して初回設定時のフォーム送信を抑止する）
     lnAddressForm.addEventListener("submit", async (event) => {
@@ -76,20 +90,11 @@ export function setupPosDialogHandlers({
   const invoiceDialogCloseButton = document.getElementById("lightning-invoice-close-button");
 
   if (showInvoiceButton && invoiceDialog && invoiceDialogCloseButton) {
+    // close イベント内で同期的に後始末する。POS 未ロードなら中断対象も無いため、ここでモジュールをロードしない
     const cleanupInvoiceDialog = () => {
-      if (typeof getLoadedPosInstance === "function") {
-        const pos = getLoadedPosInstance();
-        if (pos) {
-          pos.cancelInvoiceRequest();
-          pos.clearMessage();
-        }
-        return;
-      }
-
-      void getPosInstance().then((pos) => {
-        pos.cancelInvoiceRequest();
-        pos.clearMessage();
-      });
+      const pos = getLoadedPosInstance();
+      pos?.cancelInvoiceRequest();
+      pos?.clearMessage();
     };
 
     // 閉じるボタン・背景クリック・Escape キーのいずれで閉じた場合も進行中リクエストを中断しメッセージを消去する
@@ -111,17 +116,6 @@ export function setupPosDialogHandlers({
     });
 
     // インボイスのダイアログの外側をクリックして閉じる
-    invoiceDialog.addEventListener("click", (event) => {
-      const rect = invoiceDialog.getBoundingClientRect();
-      const isInDialog =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.bottom &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.right;
-
-      if (!isInDialog) {
-        invoiceDialog.close();
-      }
-    });
+    closeOnBackdropClick(invoiceDialog);
   }
 }

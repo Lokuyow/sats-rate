@@ -239,4 +239,13 @@ describe("setupPosDialogHandlers", () => {
 
     assert.deepEqual(harness.calls, [["getPosInstance"], ["showInvoice"]]);
   });
+
+  test("POS 未ロードのままインボイスダイアログが閉じられても、POS モジュールをロードしない", async () => {
+    const harness = createDialogHarness();
+    const { invoiceDialog } = harness.elements;
+
+    await invoiceDialog.dispatch("close");
+
+    assert.deepEqual(harness.calls, []);
+  });
 });

@@ -79,10 +79,9 @@ export class Pos {
   #posPayButton = window.document.getElementById("show-invoice-dialog");
   #loader = window.document.querySelector?.("#lightning-invoice-dialog .loader") ?? null;
 
-  // 進行中のインボイス取得を世代番号と AbortController で管理する
-  #requestGeneration = 0;
-  #abortController = null;
-  #isRequesting = false;
+  // 進行中のインボイス取得。リクエストごとに新しい AbortController を割り当て、
+  // 現在のコントローラと一致するリクエストだけが UI を更新できる（世代管理を兼ねる）
+  #activeRequest = null;
   #lightningAddressOptions = {};
 
   constructor(options = {}) {
@@ -90,16 +89,13 @@ export class Pos {
   }
 
   get isRequesting() {
-    return this.#isRequesting;
+    return this.#activeRequest !== null;
   }
 
   cancelInvoiceRequest() {
-    this.#requestGeneration += 1;
-    if (this.#abortController) {
-      this.#abortController.abort();
-      this.#abortController = null;
-    }
-    this.#isRequesting = false;
+    const request = this.#activeRequest;
+    this.#activeRequest = null;
+    request?.abort();
     this.#setLoading(false);
   }
 
@@ -241,30 +237,29 @@ export class Pos {
     await this.#generateInvoice(satsAmount, qrCodeLibraryPromise);
   }
 
-  #isCurrentGeneration(generation, signal) {
-    return this.#requestGeneration === generation && !signal.aborted;
+  #isActiveRequest(request) {
+    return this.#activeRequest === request;
   }
 
   // 支払いボタン押下時
   async #generateInvoice(satsAmount, qrCodeLibraryPromise) {
-    const generation = ++this.#requestGeneration;
-    const abortController = new AbortController();
-    this.#abortController = abortController;
-    this.#isRequesting = true;
+    const request = new AbortController();
+    this.#activeRequest = request;
+    const { signal } = request;
 
     try {
-      await this.#lnAddress.fetchAddressData({ signal: abortController.signal });
-      if (!this.#isCurrentGeneration(generation, abortController.signal)) {
+      await this.#lnAddress.fetchAddressData({ signal });
+      if (!this.#isActiveRequest(request)) {
         return;
       }
 
-      const invoice = await this.#lnAddress.getInvoice(satsAmount * 1000, { signal: abortController.signal });
-      if (!this.#isCurrentGeneration(generation, abortController.signal)) {
+      const invoice = await this.#lnAddress.getInvoice(satsAmount * 1000, { signal });
+      if (!this.#isActiveRequest(request)) {
         return;
       }
 
-      const QRCodeStyling = await (qrCodeLibraryPromise || loadQrCodeStyling());
-      if (!this.#isCurrentGeneration(generation, abortController.signal)) {
+      const QRCodeStyling = await qrCodeLibraryPromise;
+      if (!this.#isActiveRequest(request)) {
         return;
       }
 
@@ -272,31 +267,33 @@ export class Pos {
       const qrCode = new QRCodeStyling(this.#getQrCodeConfig(invoice.pr));
       qrCode.append(this.#qrWrapper);
     } catch (error) {
-      if (!this.#isCurrentGeneration(generation, abortController.signal)) {
+      if (!this.#isActiveRequest(request)) {
         return;
       }
 
-      let message;
-
-      // 翻訳されたメッセージを取得
-      const translatedMessage = window.vanilla_i18n_instance.translate("pos.errors.invoiceCreationFailed");
-
-      if (error.message) {
-        message = error.message;
-      } else if (typeof error === "object") {
-        message = JSON.stringify(error);
-      } else {
-        message = `Error: ${translatedMessage}`;
-      }
-
-      this.#setMessage(`${translatedMessage} error: ${message}`);
+      this.#setMessage(this.#formatInvoiceErrorMessage(error));
     } finally {
-      if (this.#requestGeneration === generation) {
-        this.#abortController = null;
-        this.#isRequesting = false;
+      // 後発リクエストに置き換わっている場合は、その isRequesting / ローダーを壊さない
+      if (this.#isActiveRequest(request)) {
+        this.#activeRequest = null;
         this.#setLoading(false);
       }
     }
+  }
+
+  #formatInvoiceErrorMessage(error) {
+    const translatedMessage = window.vanilla_i18n_instance.translate("pos.errors.invoiceCreationFailed");
+
+    let detail;
+    if (error?.message) {
+      detail = error.message;
+    } else if (error && typeof error === "object") {
+      detail = JSON.stringify(error);
+    } else {
+      detail = `Error: ${translatedMessage}`;
+    }
+
+    return `${translatedMessage} error: ${detail}`;
   }
 
   clearLnAddress() {

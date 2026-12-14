@@ -4,44 +4,68 @@ const addressRegExp = /^[A-Za-z0-9][A-Za-z0-9_\.\-]*@[A-Za-z0-9_\.\-]+\.[A-Za-z0
 export const DEFAULT_FETCH_TIMEOUT_MS = 10000;
 export const DEFAULT_METADATA_CACHE_TTL_MS = 5 * 60 * 1000;
 
-function createErrorWithName(message, name) {
-  const error = new Error(message);
-  error.name = name;
+function createAbortError() {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
   return error;
 }
 
+function createTimeoutError(message) {
+  const error = new Error(message);
+  error.name = "TimeoutError";
+  return error;
+}
+
+/**
+ * LUD-06 の payRequest 応答として必要な項目を満たしているか
+ * @param {any} data
+ * @returns {boolean}
+ */
+function isPayRequest(data) {
+  return Boolean(data && data.tag === "payRequest" && data.callback);
+}
+
+/**
+ * LUD-06 の `{ status: "ERROR", reason }` 応答ならエラーを投げる。
+ * reason が無い場合は技術的な応答内容ではなく汎用の案内文にする。
+ * https://github.com/lnurl/luds/blob/luds/06.md
+ */
+function throwIfLnurlError(data, fallbackMessageKey) {
+  if (data?.status !== "ERROR") {
+    return;
+  }
+  throw new Error(data.reason || window.vanilla_i18n_instance.translate(fallbackMessageKey));
+}
+
+/**
+ * タイムアウトと外部 AbortSignal に対応した JSON 取得。
+ * 中断・タイムアウト時は fetch 自体も abort し、応答を待たずに AbortError / TimeoutError で即座に拒否する。
+ */
 async function fetchJsonWithTimeout(url, { signal, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, httpErrorMessage, timeoutMessage }) {
   if (signal?.aborted) {
-    throw createErrorWithName("Aborted", "AbortError");
+    throw createAbortError();
   }
 
   const controller = new AbortController();
-  let timedOut = false;
-  let timeoutId = null;
-  let rejectRace;
-
-  const racePromise = new Promise((_, reject) => {
-    rejectRace = reject;
+  let rejectInterrupted;
+  const interrupted = new Promise((_, reject) => {
+    rejectInterrupted = reject;
   });
 
-  const onExternalAbort = () => {
+  // 理由付きエラーで先に決着させてから fetch を中断する（fetch 側の拒否理由に上書きされないようにする）
+  const interrupt = (error) => {
+    rejectInterrupted(error);
     controller.abort();
-    rejectRace(createErrorWithName("Aborted", "AbortError"));
   };
+  const onExternalAbort = () => interrupt(createAbortError());
 
-  if (signal) {
-    signal.addEventListener("abort", onExternalAbort, { once: true });
-  }
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+  const timeoutId =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => interrupt(createTimeoutError(timeoutMessage)), timeoutMs)
+      : null;
 
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-    timeoutId = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-      rejectRace(createErrorWithName(timeoutMessage, "TimeoutError"));
-    }, timeoutMs);
-  }
-
-  const requestPromise = (async () => {
+  const request = (async () => {
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) {
       throw new Error(httpErrorMessage);
@@ -50,26 +74,16 @@ async function fetchJsonWithTimeout(url, { signal, timeoutMs = DEFAULT_FETCH_TIM
   })();
 
   // 競合で先に決着した後に他方の Promise が未処理拒否にならないようにする
-  requestPromise.catch(() => {});
-  racePromise.catch(() => {});
+  request.catch(() => {});
+  interrupted.catch(() => {});
 
   try {
-    return await Promise.race([requestPromise, racePromise]);
-  } catch (error) {
-    if (timedOut) {
-      throw createErrorWithName(timeoutMessage, "TimeoutError");
-    }
-    if (signal?.aborted) {
-      throw createErrorWithName("Aborted", "AbortError");
-    }
-    throw error;
+    return await Promise.race([request, interrupted]);
   } finally {
     if (timeoutId !== null) {
       clearTimeout(timeoutId);
     }
-    if (signal) {
-      signal.removeEventListener("abort", onExternalAbort);
-    }
+    signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -118,7 +132,7 @@ export class LightningAddress {
   hasValidCachedMetadata() {
     return (
       this.#metadataFetchedAt !== null &&
-      Boolean(this.data && this.data.tag === "payRequest" && this.data.callback) &&
+      isPayRequest(this.data) &&
       this.#now() - this.#metadataFetchedAt < this.#metadataCacheTtlMs
     );
   }
@@ -146,27 +160,20 @@ export class LightningAddress {
         timeoutMessage: window.vanilla_i18n_instance.translate("lightningAddress.errors.timeout"),
       });
 
-      if (data?.status === "ERROR") {
-        // 仕様上this.data.reasonが存在するはずなのでエラー理由をスローする
-        // https://github.com/lnurl/luds/blob/luds/06.md
-        if (data.reason) {
-          throw new Error(data.reason);
-        }
-        // reason が無い場合は、技術的な応答内容ではなく汎用の案内文にする
-        const message = window.vanilla_i18n_instance.translate("lightningAddress.errors.invalidAddress");
-        throw new Error(message);
-      }
+      throwIfLnurlError(data, "lightningAddress.errors.invalidAddress");
 
-      if (!data || data.tag !== "payRequest" || !data.callback) {
-        const message = window.vanilla_i18n_instance.translate("lightningAddress.errors.invalidAddress");
-        throw new Error(message);
+      if (!isPayRequest(data)) {
+        throw new Error(window.vanilla_i18n_instance.translate("lightningAddress.errors.invalidAddress"));
       }
 
       this.data = data;
       this.#metadataFetchedAt = this.#now();
       return this.data;
     } catch (error) {
-      this.invalidateCache();
+      // 中断はメタデータの正否と無関係なので、有効なキャッシュは残す（forceRefresh 中断時など）
+      if (error?.name !== "AbortError") {
+        this.invalidateCache();
+      }
       throw error;
     }
   }
@@ -178,9 +185,8 @@ export class LightningAddress {
    * @returns {Promise<object>}
    */
   async getInvoice(amount, { signal, timeoutMs = this.#timeoutMs } = {}) {
-    if (!this.data || this.data.tag !== "payRequest" || !this.data.callback) {
-      const message = window.vanilla_i18n_instance.translate("lightningAddress.errors.invalidAddress");
-      throw new Error(message);
+    if (!isPayRequest(this.data)) {
+      throw new Error(window.vanilla_i18n_instance.translate("lightningAddress.errors.invalidAddress"));
     }
 
     // 数量のバリデーション
@@ -213,15 +219,7 @@ export class LightningAddress {
       timeoutMessage: window.vanilla_i18n_instance.translate("lightningAddress.errors.timeout"),
     });
 
-    if (invoice?.status === "ERROR") {
-      // 仕様上this.data.reasonが存在するはずなのでエラー理由をスローする
-      // https://github.com/lnurl/luds/blob/luds/06.md
-      if (invoice.reason) {
-        throw new Error(invoice.reason);
-      }
-      // reason が無い場合は、技術的な応答内容ではなく汎用の案内文にする
-      throw new Error(window.vanilla_i18n_instance.translate("lightningAddress.errors.cannotGetInvoice"));
-    }
+    throwIfLnurlError(invoice, "lightningAddress.errors.cannotGetInvoice");
 
     return invoice;
   }

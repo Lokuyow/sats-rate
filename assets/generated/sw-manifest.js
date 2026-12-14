@@ -1,6 +1,6 @@
 self.__OSATS_SW_MANIFEST = {
   "version": "2.41.0",
-  "revision": "121daa0369a3",
+  "revision": "470222673219",
   "assets": [
     "/assets/css/common.css",
     "/assets/css/currencies.css",

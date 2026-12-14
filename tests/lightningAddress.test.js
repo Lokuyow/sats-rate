@@ -355,4 +355,57 @@ describe("LightningAddress", () => {
     assert.equal(DEFAULT_METADATA_CACHE_TTL_MS, 5 * 60 * 1000);
     ln.dispose();
   });
+
+  test("signal を無視して応答しない fetch でも、タイムアウト・外部中断で即座に TimeoutError / AbortError を返す", async () => {
+    // signal に反応しない（永遠に保留する）fetch 実装
+    globalThis.fetch = () => new Promise(() => {});
+
+    const ln = new LightningAddress("alice@example.com", { timeoutMs: 20 });
+    await assert.rejects(
+      () => ln.fetchAddressData(),
+      (err) => err.name === "TimeoutError" && err.message === "lightningAddress.errors.timeout"
+    );
+
+    const ac = new AbortController();
+    const noTimeout = new LightningAddress("alice@example.com", { timeoutMs: 0 });
+    const promise = noTimeout.fetchAddressData({ signal: ac.signal });
+    ac.abort();
+    await assert.rejects(() => promise, (err) => err.name === "AbortError");
+
+    ln.dispose();
+    noTimeout.dispose();
+  });
+
+  test("forceRefresh の取得を中断しても有効なキャッシュは破棄しない（中断以外のエラーでは破棄する）", async () => {
+    const metadata = { tag: "payRequest", callback: "https://example.com/cb", minSendable: 1000, maxSendable: 100000 };
+    let mode = "ok";
+    globalThis.fetch = (_url, { signal } = {}) => {
+      if (mode === "ok") {
+        return Promise.resolve({ ok: true, json: async () => metadata });
+      }
+      if (mode === "http-error") {
+        return Promise.resolve({ ok: false, json: async () => ({}) });
+      }
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    };
+
+    const ln = new LightningAddress("alice@example.com", { timeoutMs: 5000 });
+    await ln.fetchAddressData();
+    assert.equal(ln.hasValidCachedMetadata(), true);
+
+    mode = "hang";
+    const ac = new AbortController();
+    const promise = ln.fetchAddressData({ signal: ac.signal, forceRefresh: true });
+    ac.abort();
+    await assert.rejects(() => promise, (err) => err.name === "AbortError");
+    assert.equal(ln.hasValidCachedMetadata(), true);
+    assert.equal(ln.data.callback, "https://example.com/cb");
+
+    mode = "http-error";
+    await assert.rejects(() => ln.fetchAddressData({ forceRefresh: true }), /cannotFetchData/);
+    assert.equal(ln.hasValidCachedMetadata(), false);
+    ln.dispose();
+  });
 });
