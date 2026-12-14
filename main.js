@@ -11,7 +11,9 @@ import {
   subscribeToServiceWorkerUpdates,
 } from "./assets/js/serviceWorkerManager.js";
 import {
+  ZAP_SCRIPT_URLS,
   createExternalScriptLoader,
+  createOriginPreconnector,
   createZapReadyFunctions,
   setupLazyLoadedZapButton,
 } from "./assets/js/zapLazyLoader.js";
@@ -37,7 +39,13 @@ let selectedCurrencies = [];
 let currencyInputFields = [];
 let currentCurrencyValues = {};
 const loadExternalScript = createExternalScriptLoader(document);
-const { ensureZapButtonReady, ensureZapViewReady } = createZapReadyFunctions({
+const preconnectOrigin = createOriginPreconnector(document);
+const {
+  ensureZapButtonReady,
+  ensureZapViewReady,
+  isZapButtonReady,
+  isZapViewReady,
+} = createZapReadyFunctions({
   win: window,
   loadScript: loadExternalScript,
 });
@@ -178,9 +186,15 @@ async function updateLightningUiPlaceholder() {
 }
 
 function setupLazyLoadedZapHandlers() {
-  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady);
+  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady, {
+    isReady: isZapButtonReady,
+    onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zap),
+  });
   document.querySelectorAll("button[data-nzv-id]").forEach((button) => {
-    setupLazyLoadedZapButton(button, ensureZapViewReady);
+    setupLazyLoadedZapButton(button, ensureZapViewReady, {
+      isReady: isZapViewReady,
+      onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zapView),
+    });
   });
 }
 
@@ -251,6 +265,9 @@ function buildCalculatedValues(inputField, inputValue) {
 }
 
 async function initializeApp() {
+  // 静的HTML上の Zap ボタンは通貨レート取得を待たずに即時操作可能にする
+  setupLazyLoadedZapHandlers();
+
   // CurrencyManagerのインスタンスを作成
   currencyManager.setRatesUpdateCallback(updateGlobalCurrencyRates);
 
@@ -300,7 +317,6 @@ async function initializeApp() {
 function setupEventListeners() {
   setupInputFieldsEventListeners();
   setupLazyLoadedClipboardHandlers();
-  setupLazyLoadedZapHandlers();
   document.getElementById("update-prices").addEventListener("click", updateElementsBasedOnTimestamp);
   document.getElementById("saveDefaultValuesButton").addEventListener("click", (event) => {
     saveCurrentValuesAsDefault(event);
