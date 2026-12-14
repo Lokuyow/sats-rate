@@ -2,6 +2,7 @@ import { currencyManager } from "./assets/js/currencyManager.js";
 import { formatCurrency, getLocaleSeparators, parseInput, updateCustomOptions } from "./assets/js/numberUtils.js";
 import { loadJsonFromStorage } from "./assets/js/storage.js";
 import { showNotification } from "./assets/js/notification.js";
+import { setupPosDialogHandlers } from "./assets/js/posDialogHandlers.js";
 import {
   activateWaitingServiceWorkerOnStartup,
   applyServiceWorkerUpdate,
@@ -42,6 +43,7 @@ let clipboardShareModulePromise = null;
 let clipboardButtonHandlersInitialized = false;
 let posModulePromise = null;
 let posInstancePromise = null;
+let loadedPosInstance = null;
 let posDialogHandlersInitialized = false;
 const DEFAULT_SELECTED_CURRENCIES = ["sats", "btc", "jpy", "usd", "eur"];
 const RESERVED_QUERY_PARAMS = new Set(["d", "currencies", "ts", "img_id", "lang"]);
@@ -92,7 +94,10 @@ function getClipboardShareModule() {
 
 function getPosModule() {
   if (!posModulePromise) {
-    posModulePromise = import("./assets/js/pos.js");
+    posModulePromise = import("./assets/js/pos.js").catch((error) => {
+      posModulePromise = null;
+      throw error;
+    });
   }
 
   return posModulePromise;
@@ -100,11 +105,17 @@ function getPosModule() {
 
 async function getPosInstance() {
   if (!posInstancePromise) {
-    posInstancePromise = getPosModule().then(({ Pos }) => {
-      const pos = new Pos();
-      pos.initialize();
-      return pos;
-    });
+    posInstancePromise = getPosModule()
+      .then(({ Pos }) => {
+        const pos = new Pos();
+        pos.initialize();
+        loadedPosInstance = pos;
+        return pos;
+      })
+      .catch((error) => {
+        posInstancePromise = null;
+        throw error;
+      });
   }
 
   return posInstancePromise;
@@ -1139,105 +1150,11 @@ function setupLazyLoadedPosDialogHandlers() {
 
   posDialogHandlersInitialized = true;
 
-  /**
-   * ライトニングアドレスのダイアログの制御
-   */
-  const showAddressButton = document.getElementById("show-lightning-address-dialog");
-  const lnDialog = document.getElementById("update-lightning-address-dialog");
-  const lnDialogSubmitButton = document.getElementById("lightning-address-submit-button");
-  const lnDialogCloseButton = document.getElementById("lightning-address-close-button");
-  const lnDialogClearButton = document.getElementById("lightning-address-clear-button");
-  const lnAddressForm = document.getElementById("lightning-address-form");
-
-  if (!showAddressButton || !lnDialog || !lnDialogSubmitButton || !lnDialogCloseButton || !lnDialogClearButton || !lnAddressForm) {
-    return;
-  }
-
-  // ダイアログを開く
-  showAddressButton.addEventListener("click", async () => {
-    await getPosInstance();
-    lnDialog.showModal();
-  });
-
-  // ダイアログを閉じる
-  lnDialogCloseButton.addEventListener("click", (event) => {
-    event.preventDefault(); // フォームを送信しない
-    lnDialog.close();
-  });
-
-  // フォームをクリアして設定
-  lnDialogClearButton.addEventListener("click", async (event) => {
-    event.preventDefault(); // フォームを送信しない
-    const pos = await getPosInstance();
-    pos.clearLnAddress();
-    lnDialog.close();
-  });
-
-  // ライトニングアドレスのダイアログの外側をクリックして閉じる
-  lnDialog.addEventListener("click", (event) => {
-    const rect = lnDialog.getBoundingClientRect();
-    const isInDialog = rect.top <= event.clientY && event.clientY <= rect.bottom && rect.left <= event.clientX && event.clientX <= rect.right;
-
-    if (!isInDialog) {
-      lnDialog.close();
-    }
-  });
-
-  // アドレスを設定する
-  lnDialogSubmitButton.addEventListener("click", async (event) => {
-    const isValid = lnAddressForm.checkValidity();
-    if (!isValid) {
-      return;
-    }
-
-    const pos = await getPosInstance();
-    pos.setLnAddress(lnAddressForm);
-    updateLightningUiPlaceholder();
-    event.preventDefault(); // フォームを送信しない
-    lnDialog.close();
-  });
-
-  /**
-   * 支払いインボイスのQRコードダイアログの制御
-   */
-  const showInvoiceButton = document.getElementById("show-invoice-dialog");
-  const invoiceDialog = document.getElementById("lightning-invoice-dialog");
-  const invoiceDialogCloseButton = document.getElementById("lightning-invoice-close-button");
-
-  if (!showInvoiceButton || !invoiceDialog || !invoiceDialogCloseButton) {
-    return;
-  }
-
-  // ダイアログを開く
-  showInvoiceButton.addEventListener("click", async () => {
-    const pos = await getPosInstance();
-    invoiceDialog.showModal();
-    pos.showInvoice();
-  });
-
-  // ダイアログを閉じる
-  invoiceDialogCloseButton.addEventListener("click", async (event) => {
-    event.preventDefault(); // フォームを送信しない
-    invoiceDialog.close();
-    const pos = await getPosInstance();
-    pos.clearMessage();
-  });
-
-  // インボイスのダイアログの外側をクリックして閉じる
-  invoiceDialog.addEventListener("click", (event) => {
-    const rect = invoiceDialog.getBoundingClientRect();
-    const isInDialog =
-      rect.top <= event.clientY &&
-      event.clientY <= rect.bottom &&
-      rect.left <= event.clientX &&
-      event.clientX <= rect.right;
-
-    if (!isInDialog) {
-      invoiceDialog.close();
-      void getPosInstance().then((pos) => {
-        pos.clearMessage();
-      });
-    }
+  setupPosDialogHandlers({
+    document,
+    getPosInstance,
+    getLoadedPosInstance: () => loadedPosInstance,
+    updateLightningUiPlaceholder,
   });
 }
 
