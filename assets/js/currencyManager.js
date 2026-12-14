@@ -82,7 +82,7 @@ export class CurrencyManager {
         this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
       } catch (error) {
         console.error("Error fetching currency data:", error);
-        this.handleFetchError(storedData, filteredCurrencies);
+        await this.handleFetchError(storedData, filteredCurrencies);
       }
     } else {
       console.log("Local storage data is up-to-date. Skipping API request.");
@@ -163,18 +163,27 @@ export class CurrencyManager {
     this.onRatesUpdate?.(this.currencyRates);
   }
 
-  handleFetchError(storedData, requestedCurrencies = []) {
+  async handleFetchError(storedData, requestedCurrencies = []) {
     if (storedData) {
       this.updateCurrencyRates(storedData);
+    }
 
-      let message = window.vanilla_i18n_instance.translate("alerts.fetchErrorWithData");
+    const i18n = window.vanilla_i18n_instance;
+    if (i18n?.ready && !i18n.isReady) {
+      await i18n.ready;
+    }
+
+    if (storedData) {
+      let message = i18n?.translate("alerts.fetchErrorWithData") || "最新価格レートの取得に失敗しました。過去のデータを表示しています。";
 
       // 保存データに無い通貨は金額を表示できないため、その旨もあわせて知らせる
       const missingCurrencies = requestedCurrencies.filter((currency) => !(Number(storedData[currency]) > 0));
       if (missingCurrencies.length > 0) {
-        const missingMessage = window.vanilla_i18n_instance.translate("alerts.fetchErrorMissingRates", {
-          currencies: missingCurrencies.map((currency) => currency.toUpperCase()).join(", "),
-        });
+        const formattedCurrencies = missingCurrencies.map((currency) => currency.toUpperCase()).join(", ");
+        const missingMessage =
+          i18n?.translate("alerts.fetchErrorMissingRates", {
+            currencies: formattedCurrencies,
+          }) || `次の通貨のレートが保存データにないため、金額を表示できません: ${formattedCurrencies}`;
         message = `${message}\n${missingMessage}`;
       }
 
@@ -184,7 +193,7 @@ export class CurrencyManager {
       // 表示位置は金額欄に被らないよう画面上部にする（オーナー要望）
       showNotification(message, undefined, "right", { dismissible: true, position: "top" });
     } else {
-      const message = window.vanilla_i18n_instance.translate("alerts.fetchErrorNoData");
+      const message = i18n?.translate("alerts.fetchErrorNoData") || "価格レートの取得に失敗しました。時間をおいてリロードをして下さい。";
       alert(message);
     }
   }
