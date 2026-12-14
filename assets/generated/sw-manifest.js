@@ -1,6 +1,6 @@
 self.__OSATS_SW_MANIFEST = {
   "version": "2.41.0",
-  "revision": "c8513965c343",
+  "revision": "fcc5c0bac55f",
   "assets": [
     "/assets/css/common.css",
     "/assets/css/currencies.css",
@@ -50,6 +50,7 @@ self.__OSATS_SW_MANIFEST = {
     "/assets/js/pos.js",
     "/assets/js/serviceWorkerManager.js",
     "/assets/js/storage.js",
+    "/assets/js/zapLazyLoader.js",
     "/assets/vanilla-i18n/English.json",
     "/assets/vanilla-i18n/日本語.json",
     "/currencies/index.html",
@@ -228,6 +229,7 @@ self.__OSATS_SW_MANIFEST = {
     "/assets/js/pos.js": "633bf0971266",
     "/assets/js/serviceWorkerManager.js": "e62bb8503dcb",
     "/assets/js/storage.js": "82b5cf357e54",
+    "/assets/js/zapLazyLoader.js": "7c42eb58da2b",
     "/assets/vanilla-i18n/English.json": "e39233f0e62c",
     "/assets/vanilla-i18n/日本語.json": "434e354f7c54",
     "/currencies/index.html": "00042350fd28",
@@ -235,7 +237,7 @@ self.__OSATS_SW_MANIFEST = {
     "/lib/pulltorefresh.umd.min.js": "0899958d22f4",
     "/lib/sortable@1.15.2.js": "dcddba5de2d6",
     "/lib/vanilla-i18n.min.js": "f4d63f91803e",
-    "/main.js": "5ce32bd60aa7",
+    "/main.js": "4e551b514f4f",
     "/manifest.json": "88bf5c4f2bcd",
     "/what-are-zaps/index.html": "5b63bca0bf72"
   }
