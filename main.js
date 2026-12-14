@@ -10,12 +10,15 @@ import {
   scheduleServiceWorkerInitialization,
   subscribeToServiceWorkerUpdates,
 } from "./assets/js/serviceWorkerManager.js";
+import {
+  ZAP_SCRIPT_URLS,
+  createExternalScriptLoader,
+  createOriginPreconnector,
+  createZapReadyFunctions,
+  setupLazyLoadedZapButton,
+} from "./assets/js/zapLazyLoader.js";
 
 const BASE_URL = "https://osats.money/";
-const ZAP_SCRIPT_URLS = {
-  zap: "https://cdn.jsdelivr.net/npm/nostr-zap@1",
-  zapView: "https://cdn.jsdelivr.net/npm/nostr-zap-view@1",
-};
 const dateTimeFormatOptions = {
   year: "numeric",
   month: "2-digit",
@@ -35,9 +38,17 @@ window.selectedLocale = selectedLocale;
 let selectedCurrencies = [];
 let currencyInputFields = [];
 let currentCurrencyValues = {};
-const externalScriptLoaders = new Map();
-let zapButtonReadyPromise = null;
-let zapViewReadyPromise = null;
+const loadExternalScript = createExternalScriptLoader(document);
+const preconnectOrigin = createOriginPreconnector(document);
+const {
+  ensureZapButtonReady,
+  ensureZapViewReady,
+  isZapButtonReady,
+  isZapViewReady,
+} = createZapReadyFunctions({
+  win: window,
+  loadScript: loadExternalScript,
+});
 let clipboardShareModulePromise = null;
 let clipboardButtonHandlersInitialized = false;
 let posModulePromise = null;
@@ -59,28 +70,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   await initializeApp();
 });
-
-function loadExternalScript(url, cacheKey) {
-  if (externalScriptLoaders.has(cacheKey)) {
-    return externalScriptLoaders.get(cacheKey);
-  }
-
-  const promise = new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = url;
-    script.async = true;
-    script.dataset.osatsExternal = cacheKey;
-    script.onload = () => resolve();
-    script.onerror = () => {
-      externalScriptLoaders.delete(cacheKey);
-      reject(new Error(`Failed to load script: ${cacheKey}`));
-    };
-    document.head.appendChild(script);
-  });
-
-  externalScriptLoaders.set(cacheKey, promise);
-  return promise;
-}
 
 function getClipboardShareModule() {
   if (!clipboardShareModulePromise) {
@@ -164,49 +153,6 @@ function copyTextToClipboard(text, event, align = "right") {
   fallbackCopyTextToClipboard(text, event, align);
 }
 
-async function ensureZapButtonReady() {
-  if (window.nostrZap?.initTargets) {
-    return;
-  }
-
-  if (!zapButtonReadyPromise) {
-    zapButtonReadyPromise = loadExternalScript(ZAP_SCRIPT_URLS.zap, "nostr-zap");
-  }
-
-  await zapButtonReadyPromise;
-}
-
-async function ensureZapViewReady() {
-  if (!zapViewReadyPromise) {
-    zapViewReadyPromise = (async () => {
-      if (!window.nostrZapView) {
-        await loadExternalScript(ZAP_SCRIPT_URLS.zapView, "nostr-zap-view");
-      }
-
-      if (!window.nostrZapView) {
-        throw new Error("nostrZapView did not initialize correctly.");
-      }
-
-      if (typeof window.nostrZapView.initialize === "function") {
-        window.nostrZapView.initialize();
-        return;
-      }
-
-      if (typeof window.nostrZapView.nostrZapView === "function") {
-        window.nostrZapView.nostrZapView();
-        return;
-      }
-
-      throw new Error("nostrZapView does not expose an initialization method.");
-    })().catch((error) => {
-      zapViewReadyPromise = null;
-      throw error;
-    });
-  }
-
-  await zapViewReadyPromise;
-}
-
 async function handleClipboardButtonAfterLoad(button, event) {
   const clipboardShare = await getClipboardShareModule();
   const currency = button.dataset?.currency;
@@ -239,35 +185,16 @@ async function updateLightningUiPlaceholder() {
   showInvoiceButton.disabled = !storedLightningAddress;
 }
 
-function setupLazyLoadedZapButton(button, ensureReady) {
-  if (!button) {
-    return;
-  }
-
-  button.addEventListener(
-    "click",
-    async (event) => {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      button.setAttribute("aria-busy", "true");
-
-      try {
-        await ensureReady();
-        redispatchDeferredButtonClick(button);
-      } catch (error) {
-        console.error("Failed to initialize Zap library:", error);
-      } finally {
-        button.removeAttribute("aria-busy");
-      }
-    },
-    { capture: true, once: true }
-  );
-}
-
 function setupLazyLoadedZapHandlers() {
-  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady);
+  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady, {
+    isReady: isZapButtonReady,
+    onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zap),
+  });
   document.querySelectorAll("button[data-nzv-id]").forEach((button) => {
-    setupLazyLoadedZapButton(button, ensureZapViewReady);
+    setupLazyLoadedZapButton(button, ensureZapViewReady, {
+      isReady: isZapViewReady,
+      onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zapView),
+    });
   });
 }
 
@@ -338,6 +265,9 @@ function buildCalculatedValues(inputField, inputValue) {
 }
 
 async function initializeApp() {
+  // 静的HTML上の Zap ボタンは通貨レート取得を待たずに即時操作可能にする
+  setupLazyLoadedZapHandlers();
+
   // CurrencyManagerのインスタンスを作成
   currencyManager.setRatesUpdateCallback(updateGlobalCurrencyRates);
 
@@ -387,7 +317,6 @@ async function initializeApp() {
 function setupEventListeners() {
   setupInputFieldsEventListeners();
   setupLazyLoadedClipboardHandlers();
-  setupLazyLoadedZapHandlers();
   document.getElementById("update-prices").addEventListener("click", updateElementsBasedOnTimestamp);
   document.getElementById("saveDefaultValuesButton").addEventListener("click", (event) => {
     saveCurrentValuesAsDefault(event);
