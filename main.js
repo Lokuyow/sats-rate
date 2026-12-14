@@ -1,5 +1,11 @@
 import { currencyManager } from "./assets/js/currencyManager.js";
 import { formatCurrency, getLocaleSeparators, parseInput, updateCustomOptions } from "./assets/js/numberUtils.js";
+import {
+  createRateUpdateController,
+  isValidTimestamp,
+  loadAutoUpdateEnabled,
+  saveAutoUpdateEnabled,
+} from "./assets/js/rateFreshness.js";
 import { loadJsonFromStorage } from "./assets/js/storage.js";
 import { showNotification } from "./assets/js/notification.js";
 import {
@@ -49,8 +55,7 @@ let isServiceWorkerUpdateReady = false;
 let isServiceWorkerUpdateBusy = false;
 
 // 自動更新モードフラグ（初期値はローカルストレージから取得、未設定の場合はtrue）
-const storedAutoUpdateEnabled = loadJsonFromStorage("autoUpdateEnabledLS", true);
-let autoUpdateEnabled = typeof storedAutoUpdateEnabled === "boolean" ? storedAutoUpdateEnabled : true;
+let autoUpdateEnabled = loadAutoUpdateEnabled(loadJsonFromStorage);
 
 document.addEventListener("DOMContentLoaded", async () => {
   void activateWaitingServiceWorkerOnStartup().catch((error) => {
@@ -346,7 +351,7 @@ async function initializeApp() {
 
   initializeGlobalValues();
 
-  await currencyManager.fetchCurrencyData(selectedCurrencies);
+  const initialFetchResult = await currencyManager.fetchCurrencyData(selectedCurrencies);
 
   // UIを更新
   currencyManager.updateCurrencyInputs(selectedCurrencies);
@@ -374,7 +379,7 @@ async function initializeApp() {
     });
   setupEventListeners();
   updateLightningUiPlaceholder();
-  checkAndUpdateElements();
+  checkAndUpdateElements({ allowAutoUpdate: initialFetchResult?.status !== "error" });
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("languageChange", updateLightningUiPlaceholder);
   setupThemeToggle();
@@ -388,7 +393,9 @@ function setupEventListeners() {
   setupInputFieldsEventListeners();
   setupLazyLoadedClipboardHandlers();
   setupLazyLoadedZapHandlers();
-  document.getElementById("update-prices").addEventListener("click", updateElementsBasedOnTimestamp);
+  document.getElementById("update-prices").addEventListener("click", () => {
+    void updateElementsBasedOnTimestamp();
+  });
   document.getElementById("saveDefaultValuesButton").addEventListener("click", (event) => {
     saveCurrentValuesAsDefault(event);
   });
@@ -400,8 +407,10 @@ function setupEventListeners() {
   if (autoUpdateToggle) {
     autoUpdateToggle.checked = autoUpdateEnabled;
     autoUpdateToggle.addEventListener("change", (event) => {
-      autoUpdateEnabled = event.target.checked;
-      localStorage.setItem("autoUpdateEnabledLS", JSON.stringify(autoUpdateEnabled));
+      autoUpdateEnabled = saveAutoUpdateEnabled(event.target.checked);
+      if (!document.hidden) {
+        checkAndUpdateElements();
+      }
     });
   }
 
@@ -528,7 +537,7 @@ function setupInputFieldsEventListeners() {
 }
 
 async function handleOnline() {
-  await currencyManager.fetchCurrencyData(selectedCurrencies);
+  const fetchResult = await currencyManager.fetchCurrencyData(selectedCurrencies);
   // 再取得に失敗して保存データに切り替わった場合も、金額欄の表示を
   // 現在のレートに合わせる（更新ボタン押下時と同じ再計算）
   if (lastUpdatedField) {
@@ -537,7 +546,7 @@ async function handleOnline() {
   void checkForServiceWorkerUpdates().catch((error) => {
     console.error("An error occurred while checking for updates after reconnecting:", error);
   });
-  checkAndUpdateElements();
+  checkAndUpdateElements({ allowAutoUpdate: fetchResult?.status !== "error" });
 }
 
 function sanitizeSelectedCurrencies(candidateCurrencies) {
@@ -853,6 +862,15 @@ function calculateSignificantDigits(inputDigits) {
 
 // データ取得日時のunixtimeの変換と表示
 function updateLastUpdated(timestamp) {
+  const lastUpdatedElement = document.getElementById("last-updated");
+  if (!isValidTimestamp(timestamp)) {
+    lastUpdatedTimestamp = null;
+    if (lastUpdatedElement) {
+      lastUpdatedElement.textContent = "";
+    }
+    return "";
+  }
+
   const updatedAt = new Date(timestamp * 1000);
   const userLocale = navigator.language || navigator.userLanguage;
   const formatter = new Intl.DateTimeFormat(userLocale, {
@@ -861,132 +879,41 @@ function updateLastUpdated(timestamp) {
   });
   const formattedDate = formatter.format(updatedAt);
 
-  document.getElementById("last-updated").textContent = formattedDate;
+  if (lastUpdatedElement) {
+    lastUpdatedElement.textContent = formattedDate;
+  }
   lastUpdatedTimestamp = timestamp;
 
   return formattedDate;
 }
 
+const rateUpdateController = createRateUpdateController({
+  getLastUpdatedTimestamp: () => lastUpdatedTimestamp,
+  getSelectedCurrencies: () => selectedCurrencies,
+  getUpdatePricesElement: () => document.getElementById("update-prices"),
+  getLastUpdatedElement: () => document.getElementById("last-updated"),
+  isDocumentHidden: () => document.hidden,
+  isAutoUpdateEnabled: () => autoUpdateEnabled,
+  fetchCurrencyData: () => currencyManager.fetchCurrencyData(selectedCurrencies),
+  onAfterRatesUpdated: () => {
+    if (lastUpdatedField) {
+      calculateValues(lastUpdatedField);
+    }
+  },
+});
+
 // ページ読み込みもしくは表示状態が変わった際の要素更新処理
-export function checkAndUpdateElements() {
-  // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
-  const diffTime = Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
-  const updatePricesElement = document.getElementById("update-prices");
-  const lastUpdatedElement = document.getElementById("last-updated");
-
-  updateElementClass(updatePricesElement, diffTime >= 610);
-  updateElementClass(lastUpdatedElement, diffTime >= 610);
-
-  // 既存のタイマーをクリア
-  if (updateTimer) {
-    clearTimeout(updateTimer);
-  }
-
-  // 610秒経過していない場合、残り時間をタイマーにセット
-  if (diffTime < 610) {
-    const remainingTime = (610 - diffTime) * 1000 + 1000; // ミリ秒に変換して1秒追加
-    updateTimer = setTimeout(() => {
-      checkAndUpdateElements();
-    }, remainingTime);
-  }
+export function checkAndUpdateElements(options) {
+  rateUpdateController.checkAndUpdateElements(options);
 }
 
-// タイマーのIDを保持するための変数を追加
-let updateTimer = null;
-
 function handleVisibilityChange() {
-  if (document.hidden) {
-    // 画面が非表示になったらタイマーをクリア
-    if (updateTimer) {
-      clearTimeout(updateTimer);
-      updateTimer = null;
-    }
-    return;
-  }
-
-  // 画面が表示された時の処理
-  checkAndUpdateElements();
+  rateUpdateController.handleVisibilityChange();
 }
 
 // レート更新ボタンを押したとき
-async function updateElementsBasedOnTimestamp() {
-  // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
-  const diffTime = Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
-
-  const updatePricesElement = document.getElementById("update-prices");
-  const lastUpdatedElement = document.getElementById("last-updated");
-
-  if (diffTime >= 610) {
-    // すぐにアニメーションを開始
-    let svg = updatePricesElement.querySelector("svg");
-    if (svg && !svg.classList.contains("rotated")) {
-      svg.classList.add("rotated");
-    }
-
-    // 更新中の状態を設定
-    updatePricesElement.classList.add("updating");
-
-    // アニメーション開始時刻を記録
-    const animationStartTime = Date.now();
-
-    try {
-      // データを取得
-      await currencyManager.fetchCurrencyData(selectedCurrencies);
-      const updatedDiffTime = Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
-
-      // 計算処理
-      if (lastUpdatedField) {
-        calculateValues(lastUpdatedField);
-      }
-
-      // 最低アニメーション持続時間を保証
-      const animationDuration = Date.now() - animationStartTime;
-      if (animationDuration < 800) {
-        await new Promise((resolve) => setTimeout(resolve, 800 - animationDuration));
-      }
-
-      // 要素のクラスを更新
-      updateElementClass(updatePricesElement, updatedDiffTime >= 610);
-      updateElementClass(lastUpdatedElement, updatedDiffTime >= 610);
-    } catch (error) {
-      console.error("データの更新中にエラーが発生しました:", error);
-
-      // エラー時も最低アニメーション時間を保証
-      const animationDuration = Date.now() - animationStartTime;
-      if (animationDuration < 800) {
-        await new Promise((resolve) => setTimeout(resolve, 800 - animationDuration));
-      }
-
-      // エラー状態の表示
-      updatePricesElement.classList.add("outdated");
-      updatePricesElement.classList.remove("recent");
-    } finally {
-      // アニメーションを終了
-      if (svg) {
-        svg.classList.remove("rotated");
-      }
-      // 更新中の状態を解除
-      updatePricesElement.classList.remove("updating");
-    }
-  }
-}
-
-// 変更後のupdateElementClass関数
-function updateElementClass(element, isOutdated) {
-  if (isOutdated) {
-    element.classList.add("outdated");
-    element.classList.remove("recent");
-    // 自動更新が有効かつ更新中でなければ、直ちに更新処理を実行
-    if (element.id === "update-prices" && autoUpdateEnabled && !element.classList.contains("updating")) {
-      element.classList.add("updating");
-      void updateElementsBasedOnTimestamp();
-    }
-  } else {
-    element.classList.remove("outdated");
-    element.classList.add("recent");
-    element.classList.remove("updating");
-  }
-  element.style.visibility = "visible";
+async function updateElementsBasedOnTimestamp(options) {
+  return rateUpdateController.updateElementsBasedOnTimestamp(options);
 }
 
 // 選択

@@ -1,5 +1,6 @@
 import { loadJsonFromStorage } from "./storage.js";
 import { showNotification } from "./notification.js";
+import { isRateOutdated } from "./rateFreshness.js";
 
 // CoinGecko API の応答がぶら下がっても初期化が止まらないようにするタイムアウト（ミリ秒）
 const FETCH_TIMEOUT_MS = 10000;
@@ -69,7 +70,7 @@ export class CurrencyManager {
       } else {
         this.currencyRates = {};
       }
-      return;
+      return { status: "skipped-no-external" };
     }
 
     const needFetchAPI = this.doesNeedFetchAPI(storedData, filteredCurrencies);
@@ -80,13 +81,16 @@ export class CurrencyManager {
         this.updateCurrencyRates(currencyData);
         localStorage.setItem("currencyRatesLS", JSON.stringify(currencyData));
         this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
+        return { status: "fetched" };
       } catch (error) {
         console.error("Error fetching currency data:", error);
         this.handleFetchError(storedData, filteredCurrencies);
+        return { status: "error", error };
       }
     } else {
       console.log("Local storage data is up-to-date. Skipping API request.");
       this.updateCurrencyRates(storedData);
+      return { status: "cache-hit" };
     }
   }
 
@@ -190,10 +194,7 @@ export class CurrencyManager {
   }
 
   isDataOutdated(lastUpdatedAt) {
-    const lastUpdatedTimestamp = lastUpdatedAt;
-    const currentTime = Math.floor(Date.now() / 1000);
-    // 端末時計がサーバー時刻より遅れていると負になるため、0にクランプする
-    return Math.max(0, currentTime - lastUpdatedTimestamp) > 610;
+    return isRateOutdated(lastUpdatedAt);
   }
 
   updateCurrencyInputs(selectedCurrencies) {
