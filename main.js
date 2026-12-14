@@ -1,4 +1,4 @@
-import { currencyManager } from "./assets/js/currencyManager.js";
+import { createFetchResult, currencyManager } from "./assets/js/currencyManager.js";
 import { formatCurrency, getLocaleSeparators, parseInput, updateCustomOptions } from "./assets/js/numberUtils.js";
 import { loadJsonFromStorage } from "./assets/js/storage.js";
 import { showNotification } from "./assets/js/notification.js";
@@ -47,7 +47,15 @@ const DEFAULT_SELECTED_CURRENCIES = ["sats", "btc", "jpy", "usd", "eur"];
 const RESERVED_QUERY_PARAMS = new Set(["d", "currencies", "ts", "img_id", "lang"]);
 let isServiceWorkerUpdateReady = false;
 let isServiceWorkerUpdateBusy = false;
+// 最終更新からこの秒数以上経過したレートを「古い」とみなし、更新ボタンを outdated 表示にする
+const RATE_STALE_THRESHOLD_SECONDS = 610;
+// 起動時のバックグラウンド取得（Stale-While-Revalidate）の状態
+// - hasUserEditedSinceInit: 応答到着前にユーザーが金額を編集したか（編集済みなら初期値で上書きしない）
+// - startupBaseCurrencyValue: 起動時に決まった基準通貨と金額。編集以外のキー操作（Tab でのフォーカス移動など）で
+//   グローバルの baseCurrencyValue が書き換わっても、応答到着時はこの値で再計算する
+// - initialRatesFetchPromise: 取得完了を待つための Promise（テスト・呼び出し側向け）
 let hasUserEditedSinceInit = false;
+let startupBaseCurrencyValue = {};
 let initialRatesFetchPromise = null;
 
 // 自動更新モードフラグ（初期値はローカルストレージから取得、未設定の場合はtrue）
@@ -341,6 +349,7 @@ function buildCalculatedValues(inputField, inputValue) {
 
 export async function initializeApp() {
   hasUserEditedSinceInit = false;
+  startupBaseCurrencyValue = {};
   lastUpdatedTimestamp = null;
   initialRatesFetchPromise = null;
   updateStoredCurrencyRates({});
@@ -352,6 +361,7 @@ export async function initializeApp() {
   await currencyManager.loadCurrencies();
 
   initializeGlobalValues();
+  startupBaseCurrencyValue = { ...baseCurrencyValue };
 
   // ローカルストレージに過去レートがあれば即座に反映し、API 取得要否だけを判定する（Stale-While-Revalidate）
   const { needsFetch } = currencyManager.hydrateCachedRates(selectedCurrencies);
@@ -394,7 +404,7 @@ export async function initializeApp() {
   // 必要な場合のみ裏側で最新レートを取得し、UI 操作をブロックしない
   initialRatesFetchPromise = needsFetch
     ? fetchRatesInBackgroundOnStartup()
-    : Promise.resolve({ updated: false, usedFallback: false, failed: false });
+    : Promise.resolve(createFetchResult());
 }
 
 export function getInitialRatesFetchPromise() {
@@ -414,7 +424,14 @@ function setUpdatePricesBusyState(isBusy) {
   }
 }
 
-function recalculateAfterRatesUpdate() {
+// ユーザーが金額を編集した（入力・貼り付け・基準通貨の切替）ことを記録する
+function markUserEdited() {
+  hasUserEditedSinceInit = true;
+}
+
+// 起動時の取得完了後の再計算。応答前に編集されていればその入力を優先し、
+// 未編集なら起動時の基準値（URL クエリ等の元の精度を保持）で再計算する
+function recalculateAfterStartupFetch() {
   if (hasUserEditedSinceInit) {
     if (lastUpdatedField) {
       calculateValues(lastUpdatedField);
@@ -422,18 +439,18 @@ function recalculateAfterRatesUpdate() {
     return;
   }
 
-  prepareAndCalculate(baseCurrencyValue);
+  prepareAndCalculate(startupBaseCurrencyValue);
 }
 
 async function fetchRatesInBackgroundOnStartup() {
   setUpdatePricesBusyState(true);
   try {
     const result = await currencyManager.fetchCurrencyData(selectedCurrencies);
-    recalculateAfterRatesUpdate();
+    recalculateAfterStartupFetch();
     return result;
   } catch (error) {
     console.error("An error occurred while fetching currency data in background:", error);
-    return { updated: false, usedFallback: false, failed: true };
+    return createFetchResult({ failed: true });
   } finally {
     setUpdatePricesBusyState(false);
     // 取得直後の失敗時に autoUpdateEnabled で即時再帰ループしないよう自動更新を抑止
@@ -715,8 +732,9 @@ function processGlobalValues(queryParamsBase) {
 
 // キーボードから入力したときの直接入力フィールドの処理
 function handleInputFormatting(event) {
+  // keyup はフォーカス移動（Tab）等の非編集キーでも発火するため、編集とはみなさない
   if (event?.type === "input" || event?.type === "paste") {
-    hasUserEditedSinceInit = true;
+    markUserEdited();
   }
 
   const inputElement = event.target;
@@ -773,8 +791,9 @@ function prepareAndCalculate(baseCurrencyValue) {
   }
 }
 
+// index.html のインライン属性から呼ばれる、ユーザー操作起点の再計算
 function handleUserCurrencyInput(inputField, sourceValue = null) {
-  hasUserEditedSinceInit = true;
+  markUserEdited();
   calculateValues(inputField, sourceValue);
 }
 
@@ -961,8 +980,9 @@ export function checkAndUpdateElements({ allowAutoUpdate = true } = {}) {
   const updatePricesElement = document.getElementById("update-prices");
   const lastUpdatedElement = document.getElementById("last-updated");
 
-  updateElementClass(updatePricesElement, diffTime >= 610, { allowAutoUpdate });
-  updateElementClass(lastUpdatedElement, diffTime >= 610, { allowAutoUpdate });
+  const isOutdated = diffTime >= RATE_STALE_THRESHOLD_SECONDS;
+  updateElementClass(updatePricesElement, isOutdated, { allowAutoUpdate });
+  updateElementClass(lastUpdatedElement, isOutdated, { allowAutoUpdate });
 
   // 既存のタイマーをクリア
   if (updateTimer) {
@@ -970,9 +990,9 @@ export function checkAndUpdateElements({ allowAutoUpdate = true } = {}) {
     updateTimer = null;
   }
 
-  // 610秒経過していない場合、残り時間をタイマーにセット
-  if (diffTime < 610) {
-    const remainingTime = (610 - diffTime) * 1000 + 1000; // ミリ秒に変換して1秒追加
+  // しきい値に達していない場合、残り時間をタイマーにセット
+  if (!isOutdated) {
+    const remainingTime = (RATE_STALE_THRESHOLD_SECONDS - diffTime) * 1000 + 1000; // ミリ秒に変換して1秒追加
     updateTimer = setTimeout(() => {
       checkAndUpdateElements();
     }, remainingTime);
@@ -1003,7 +1023,7 @@ async function updateElementsBasedOnTimestamp() {
   const updatePricesElement = document.getElementById("update-prices");
   const lastUpdatedElement = document.getElementById("last-updated");
 
-  if (diffTime >= 610) {
+  if (diffTime >= RATE_STALE_THRESHOLD_SECONDS) {
     // すぐにアニメーションを開始
     let svg = updatePricesElement.querySelector("svg");
     if (svg && !svg.classList.contains("rotated")) {
@@ -1019,7 +1039,7 @@ async function updateElementsBasedOnTimestamp() {
     try {
       // データを取得
       await currencyManager.fetchCurrencyData(selectedCurrencies);
-      const updatedDiffTime = Math.max(0, Math.floor(Date.now() / 1000) - lastUpdatedTimestamp);
+      const updatedDiffTime = getElapsedSecondsSinceLastUpdate();
 
       // 計算処理
       if (lastUpdatedField) {
@@ -1033,8 +1053,9 @@ async function updateElementsBasedOnTimestamp() {
       }
 
       // 要素のクラスを更新
-      updateElementClass(updatePricesElement, updatedDiffTime >= 610);
-      updateElementClass(lastUpdatedElement, updatedDiffTime >= 610);
+      const isStillOutdated = updatedDiffTime >= RATE_STALE_THRESHOLD_SECONDS;
+      updateElementClass(updatePricesElement, isStillOutdated);
+      updateElementClass(lastUpdatedElement, isStillOutdated);
     } catch (error) {
       console.error("データの更新中にエラーが発生しました:", error);
 
@@ -1140,7 +1161,7 @@ function setupLazyLoadedClipboardHandlers() {
 
 // クリップボードから貼り付け
 async function pasteFromClipboardToInput(currency) {
-  hasUserEditedSinceInit = true;
+  markUserEdited();
   const clipboardShare = await getClipboardShareModule();
   const clipboardData = await clipboardShare.readFromClipboard();
   const inputElement = document.getElementById(currency);

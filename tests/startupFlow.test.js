@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CurrencyManager, currencyManager } from "../assets/js/currencyManager.js";
+import { CurrencyManager, createFetchResult, currencyManager } from "../assets/js/currencyManager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -512,12 +512,11 @@ async function bootMainApp(envOptions) {
   currencyManager.onRatesUpdate = null;
 
   const env = createTestEnvironment(envOptions);
-  activeCleanups.push(async (mod) => {
+  // import が失敗しても環境は必ず後始末する。mod は import 完了後に代入される
+  let mod = null;
+  activeCleanups.push(async () => {
     try {
-      const pending = mod?.getInitialRatesFetchPromise?.();
-      if (pending) {
-        await pending.catch(() => {});
-      }
+      await mod?.getInitialRatesFetchPromise?.()?.catch(() => {});
     } finally {
       env.cleanup();
     }
@@ -525,17 +524,7 @@ async function bootMainApp(envOptions) {
 
   caseCounter += 1;
   const mainUrl = `${pathToFileURL(path.join(repoRoot, "main.js")).href}?case=${Date.now()}-${caseCounter}`;
-  const mod = await import(mainUrl);
-  activeCleanups[activeCleanups.length - 1] = async () => {
-    try {
-      const pending = mod.getInitialRatesFetchPromise?.();
-      if (pending) {
-        await pending.catch(() => {});
-      }
-    } finally {
-      env.cleanup();
-    }
-  };
+  mod = await import(mainUrl);
 
   await mod.initializeApp();
   return { env, mod };
@@ -549,6 +538,18 @@ afterEach(async () => {
     const fn = activeCleanups.pop();
     await fn();
   }
+});
+
+describe("createFetchResult", () => {
+  test("未指定のフラグは false で補完され、常に同じ形の結果を返す", () => {
+    assert.deepEqual(createFetchResult(), { updated: false, usedFallback: false, failed: false });
+    assert.deepEqual(createFetchResult({ updated: true }), { updated: true, usedFallback: false, failed: false });
+    assert.deepEqual(createFetchResult({ usedFallback: true, failed: true }), {
+      updated: false,
+      usedFallback: true,
+      failed: true,
+    });
+  });
 });
 
 describe("CurrencyManager キャッシュハイドレーションと取得制御", () => {
@@ -868,6 +869,38 @@ describe("起動時の非同期レート取得と Stale-While-Revalidate フロ�
     assert.equal(satsInput.value, "500");
     assert.equal(env.document.getElementById("btc").value, "0.000005");
     assert.equal(env.document.getElementById("jpy").value, "100");
+  });
+
+  test("制約1: API 応答前に Tab でフォーカス移動しただけ（keyup のみ・未編集）の場合は、起動時の基準値で再計算し 0 で上書きしない", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const apiDeferred = createDeferred();
+
+    const { env, mod } = await bootMainApp({
+      storage: { selectedCurrenciesLS: ["sats", "btc", "jpy"] },
+      fetchHandler: async () => {
+        await apiDeferred.promise;
+        return {
+          ok: true,
+          json: async () => ({
+            bitcoin: { jpy: 15000000, last_updated_at: now },
+          }),
+        };
+      },
+    });
+
+    // キャッシュなしで「—」表示の JPY 欄へ Tab で移動（keyup のみ発火し、値は変わらない）
+    const jpyInput = env.document.getElementById("jpy");
+    assert.equal(jpyInput.value, "—");
+    jpyInput.focus();
+    jpyInput.dispatchEvent({ type: "keyup", key: "Tab" });
+
+    apiDeferred.resolve();
+    await mod.getInitialRatesFetchPromise();
+
+    // 起動時の 100 sats を基準に法定通貨が算出され、全欄 0 にはならない
+    assert.equal(env.document.getElementById("sats").value, "100");
+    assert.equal(env.document.getElementById("btc").value, "0.000001");
+    assert.equal(jpyInput.value, "15");
   });
 
   test("制約1: API 応答前にユーザーが基準通貨を切り替えて入力した場合、その基準通貨と金額で再計算する", async () => {
