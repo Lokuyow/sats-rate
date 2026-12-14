@@ -6,6 +6,7 @@ const SW_VERSION_MESSAGE_TIMEOUT_MS = 3000;
 let newVersionAvailable = false;
 let isCheckingForUpdates = false;
 let isActivatingUpdate = false;
+let isUpdateCheckInFlight = false;
 let registrationPromise = null;
 let scheduledInitializationPromise = null;
 let controllerChangeListenerAttached = false;
@@ -59,14 +60,20 @@ function isServiceWorkerUsable() {
   return true;
 }
 
+function isFinishedWorkerState(state) {
+  return state === "activated" || state === "redundant";
+}
+
+function getUpdateStateSnapshot() {
+  return {
+    newVersionAvailable,
+    isCheckingForUpdates,
+    isActivatingUpdate,
+  };
+}
+
 function notifyUpdateListeners() {
-  updateListeners.forEach((listener) =>
-    listener({
-      newVersionAvailable,
-      isCheckingForUpdates,
-      isActivatingUpdate,
-    })
-  );
+  updateListeners.forEach((listener) => listener(getUpdateStateSnapshot()));
 }
 
 function updateState(nextState) {
@@ -165,31 +172,36 @@ function handleControllerChange() {
   thisTabRequestedActivation = false;
 }
 
+// 有効化が完了（activated）または失敗（redundant）したときの後始末。
+// controllerchange が発火しないケースでも isActivatingUpdate を確実に解除する。
+// 失敗時はこのタブの有効化要求も取り消し、後続の別タブ由来の controllerchange で
+// リロードしないようにする。
+function finishActivation(worker) {
+  if (worker.state === "redundant") {
+    thisTabRequestedActivation = false;
+  }
+  updateState({ isActivatingUpdate: false });
+}
+
 function observeActivatingWorker(worker) {
   if (!worker || observedActivatingWorkers.has(worker)) {
     return;
   }
 
-  if (worker.state === "activated" || worker.state === "redundant") {
-    if (worker.state === "redundant") {
-      thisTabRequestedActivation = false;
-    }
-    updateState({ isActivatingUpdate: false });
+  if (isFinishedWorkerState(worker.state)) {
+    finishActivation(worker);
     return;
   }
 
   observedActivatingWorkers.add(worker);
 
   const handleStateChange = () => {
-    if (worker.state !== "activated" && worker.state !== "redundant") {
+    if (!isFinishedWorkerState(worker.state)) {
       return;
     }
 
     worker.removeEventListener("statechange", handleStateChange);
-    if (worker.state === "redundant") {
-      thisTabRequestedActivation = false;
-    }
-    updateState({ isActivatingUpdate: false });
+    finishActivation(worker);
   };
 
   worker.addEventListener("statechange", handleStateChange);
@@ -206,13 +218,14 @@ async function getLatestRegistration() {
 
   const registration = await navigator.serviceWorker.getRegistration().catch(() => null);
   if (registration) {
-    rememberRegistration(registration);
     attachRegistrationListeners(registration);
   }
 
   return registration;
 }
 
+// installing ワーカーの結末を待つ。installed 以外の遷移後状態（activating / activated /
+// redundant）や、呼び出し時点で既に到達している状態も扱い、timeoutMs で必ず解決する。
 async function waitForInstallationOutcome(installingWorker, timeoutMs = INSTALL_OUTCOME_TIMEOUT_MS) {
   if (!installingWorker) {
     return { status: "no-update" };
@@ -220,89 +233,68 @@ async function waitForInstallationOutcome(installingWorker, timeoutMs = INSTALL_
 
   return new Promise((resolve) => {
     let settled = false;
-    let timeoutId = null;
-
-    const cleanup = () => {
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-      installingWorker.removeEventListener("statechange", handleStateChange);
-    };
 
     const finish = (status) => {
       if (settled) {
         return;
       }
       settled = true;
-      cleanup();
+      clearTimeout(timeoutId);
+      installingWorker.removeEventListener("statechange", evaluateState);
       resolve({ status });
     };
 
-    const evaluateState = () => {
-      const state = installingWorker.state;
+    // installed を通過済みのワーカー（または installed で待機していないワーカー）の状態を確定させる。
+    const finishWithPostInstallState = () => {
+      switch (installingWorker.state) {
+        case "activating":
+          updateState({ newVersionAvailable: false, isActivatingUpdate: true });
+          observeActivatingWorker(installingWorker);
+          finish("activating");
+          return true;
+        case "activated":
+          updateState({ newVersionAvailable: false, isActivatingUpdate: false });
+          finish("no-update");
+          return true;
+        case "redundant":
+          updateState({ isActivatingUpdate: false });
+          finish("no-update");
+          return true;
+        default:
+          return false;
+      }
+    };
 
-      if (state === "installed") {
-        getLatestRegistration()
-          .catch(() => null)
-          .then((registration) => {
-            if (settled) {
-              return;
-            }
-
-            if (navigator.serviceWorker.controller && registration && registration.waiting) {
-              updateState({ newVersionAvailable: true });
-              finish("update-ready");
-              return;
-            }
-
-            if (installingWorker.state === "activating") {
-              updateState({ newVersionAvailable: false, isActivatingUpdate: true });
-              observeActivatingWorker(installingWorker);
-              finish("activating");
-              return;
-            }
-
-            if (installingWorker.state === "activated") {
-              updateState({ newVersionAvailable: false, isActivatingUpdate: false });
-              finish("no-update");
-              return;
-            }
-
-            finish("no-update");
-          });
+    // installed は「既存 SW 配下で waiting になった（更新あり）」か「初回インストール直後」かを
+    // registration から判断する。判定待ちの間に別状態へ遷移していれば、その状態を優先する。
+    const finishWithInstalledState = async () => {
+      const registration = await getLatestRegistration().catch(() => null);
+      if (settled) {
         return;
       }
 
-      if (state === "activating") {
-        updateState({ newVersionAvailable: false, isActivatingUpdate: true });
-        observeActivatingWorker(installingWorker);
-        finish("activating");
+      if (navigator.serviceWorker.controller && registration?.waiting) {
+        updateState({ newVersionAvailable: true });
+        finish("update-ready");
         return;
       }
 
-      if (state === "activated") {
-        updateState({ newVersionAvailable: false, isActivatingUpdate: false });
-        finish("no-update");
-        return;
-      }
-
-      if (state === "redundant") {
-        updateState({ isActivatingUpdate: false });
+      if (!finishWithPostInstallState()) {
         finish("no-update");
       }
     };
 
-    const handleStateChange = () => {
-      evaluateState();
-    };
+    function evaluateState() {
+      if (installingWorker.state === "installed") {
+        void finishWithInstalledState();
+        return;
+      }
 
-    installingWorker.addEventListener("statechange", handleStateChange);
+      finishWithPostInstallState();
+    }
 
-    timeoutId = setTimeout(() => {
-      finish("timeout");
-    }, timeoutMs);
-
+    installingWorker.addEventListener("statechange", evaluateState);
+    const timeoutId = setTimeout(() => finish("timeout"), timeoutMs);
     evaluateState();
   });
 }
@@ -362,9 +354,8 @@ function attachRegistrationListeners(registration) {
   });
 }
 
-async function resolveUpdateReady() {
+function resolveUpdateReady() {
   updateState({ newVersionAvailable: true });
-
   return { status: "update-ready" };
 }
 
@@ -406,7 +397,6 @@ async function registerServiceWorker() {
 
   try {
     const registration = await navigator.serviceWorker.register(SW_URL, { updateViaCache: "none" });
-    rememberRegistration(registration);
     attachRegistrationListeners(registration);
     return registration;
   } catch (error) {
@@ -474,11 +464,7 @@ export function scheduleServiceWorkerInitialization() {
 
 export function subscribeToServiceWorkerUpdates(listener) {
   updateListeners.add(listener);
-  listener({
-    newVersionAvailable,
-    isCheckingForUpdates,
-    isActivatingUpdate,
-  });
+  listener(getUpdateStateSnapshot());
 
   return () => {
     updateListeners.delete(listener);
@@ -495,10 +481,22 @@ export async function applyServiceWorkerUpdate() {
 }
 
 export async function checkForServiceWorkerUpdates() {
-  if (isCheckingForUpdates || isActivatingUpdate) {
+  // isCheckingForUpdates は registration 取得後に立てるため、それまでの await 中に
+  // 並行呼び出し（オンライン復帰と手動ボタンの同時発火など）がガードをすり抜けないよう、
+  // 呼び出し直後に同期的に立てる内部フラグでも再入を防ぐ。
+  if (isUpdateCheckInFlight || isCheckingForUpdates || isActivatingUpdate) {
     return { status: "busy" };
   }
 
+  isUpdateCheckInFlight = true;
+  try {
+    return await runUpdateCheck();
+  } finally {
+    isUpdateCheckInFlight = false;
+  }
+}
+
+async function runUpdateCheck() {
   const registration = (await initializeServiceWorker()) || (await getLatestRegistration());
   if (!registration) {
     return { status: "unavailable" };
@@ -538,36 +536,64 @@ export async function checkForServiceWorkerUpdates() {
   }
 }
 
+// promise が timeoutMs 以内に解決しなければ fallbackValue で解決する。
+function withTimeout(promise, timeoutMs, fallbackValue) {
+  let timeoutId;
+  const timeout = new Promise((resolve) => {
+    timeoutId = setTimeout(() => resolve(fallbackValue), timeoutMs);
+  });
+
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
+}
+
+// registration.active が無い場合に navigator.serviceWorker.ready を待つ。
+// ready は active ワーカーが現れるまで無期限に待機し得るため、タイムアウトで null に倒す。
 function waitForReadyRegistration(timeoutMs = SW_READY_TIMEOUT_MS) {
   const readyPromise = navigator.serviceWorker?.ready;
   if (!readyPromise || typeof readyPromise.then !== "function") {
     return Promise.resolve(null);
   }
 
-  return new Promise((resolve) => {
-    let settled = false;
-    const timeoutId = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      resolve(null);
-    }, timeoutMs);
+  const readyRegistration = readyPromise.then(
+    (registration) => registration ?? null,
+    () => null
+  );
+  return withTimeout(readyRegistration, timeoutMs, null);
+}
 
-    const finish = (registration) => {
-      if (settled) {
-        return;
+// active ワーカーに GET_VERSION を送り、MessageChannel 経由で応答を受け取る。
+// 応答が無い・送信に失敗した場合は null に倒し、Promise が保留され続けないようにする。
+async function requestVersionFromWorker(worker) {
+  const messageChannel = new MessageChannel();
+  const port = messageChannel.port1;
+  const response = new Promise((resolve, reject) => {
+    port.onmessage = (event) => {
+      if (event.data?.error) {
+        reject(event.data.error);
+      } else {
+        resolve(event.data?.version ?? null);
       }
-      settled = true;
-      clearTimeout(timeoutId);
-      resolve(registration);
     };
-
-    readyPromise.then(
-      (registration) => finish(registration ?? null),
-      () => finish(null)
-    );
   });
+
+  const closePort = () => {
+    port.onmessage = null;
+    port.close?.();
+  };
+
+  try {
+    worker.postMessage({ type: "GET_VERSION" }, [messageChannel.port2]);
+  } catch {
+    // postMessage 自体の失敗は応答なしと同じ扱いにする。
+    closePort();
+    return null;
+  }
+
+  try {
+    return await withTimeout(response, SW_VERSION_MESSAGE_TIMEOUT_MS, null);
+  } finally {
+    closePort();
+  }
 }
 
 export async function fetchVersionFromSW() {
@@ -577,54 +603,11 @@ export async function fetchVersionFromSW() {
   }
 
   const activeRegistration = registration.active ? registration : await waitForReadyRegistration();
-  if (!activeRegistration || !activeRegistration.active) {
+  if (!activeRegistration?.active) {
     return null;
   }
 
-  return new Promise((resolve, reject) => {
-    const messageChannel = new MessageChannel();
-    let settled = false;
-
-    const cleanupPort = () => {
-      messageChannel.port1.onmessage = null;
-      messageChannel.port1.close?.();
-    };
-
-    // Fall back to null if the service worker does not respond in time,
-    // so the promise never stays pending forever.
-    const timeoutId = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanupPort();
-      resolve(null);
-    }, SW_VERSION_MESSAGE_TIMEOUT_MS);
-
-    const settle = (callback, value) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timeoutId);
-      cleanupPort();
-      callback(value);
-    };
-
-    messageChannel.port1.onmessage = (event) => {
-      if (event.data?.error) {
-        settle(reject, event.data.error);
-      } else {
-        settle(resolve, event.data?.version ?? null);
-      }
-    };
-
-    try {
-      activeRegistration.active.postMessage({ type: "GET_VERSION" }, [messageChannel.port2]);
-    } catch {
-      settle(resolve, null);
-    }
-  });
+  return requestVersionFromWorker(activeRegistration.active);
 }
 
 export async function displaySiteVersion(elementId = "siteVersion") {

@@ -513,6 +513,81 @@ describe("serviceWorkerManager: waitForInstallationOutcome と checkForServiceWo
     installing.transitionTo("redundant");
     await firstCheck;
   });
+
+  test("同一ティックでの並行呼び出し（オンライン復帰と手動ボタンの同時発火など）でも registration.update() は 1 回だけで、後発は busy を返す", async () => {
+    const active = createMockWorker("activated");
+    const registration = createMockRegistration({ active });
+
+    const { mod } = await setupSwTestEnv({ controller: active, registration });
+    await flushMicrotasks();
+
+    const [first, second] = await Promise.all([
+      mod.checkForServiceWorkerUpdates(),
+      mod.checkForServiceWorkerUpdates(),
+    ]);
+
+    assert.deepEqual(first, { status: "no-update" });
+    assert.deepEqual(second, { status: "busy" });
+    assert.equal(registration.updateCount, 1);
+
+    // 完了後は再度チェックできる（内部フラグが解除されている）
+    const third = await mod.checkForServiceWorkerUpdates();
+    assert.deepEqual(third, { status: "no-update" });
+    assert.equal(registration.updateCount, 2);
+  });
+
+  test("installed 判定の registration 取得待ちの間に activating へ遷移した場合は activating を返す", async () => {
+    const active = createMockWorker("activated");
+    const installing = createMockWorker("installing");
+    let registration;
+    registration = createMockRegistration({
+      active,
+      onUpdate: () => {
+        registration.installing = installing;
+      },
+    });
+
+    let holdGetRegistration = false;
+    let releaseGetRegistration;
+    const { mod } = await setupSwTestEnv({
+      controller: active,
+      registration,
+      getRegistrationImpl: () => {
+        if (!holdGetRegistration) {
+          return registration;
+        }
+        return new Promise((resolve) => {
+          releaseGetRegistration = () => resolve(registration);
+        });
+      },
+    });
+    await flushMicrotasks();
+
+    const states = [];
+    mod.subscribeToServiceWorkerUpdates((state) => states.push({ ...state }));
+
+    const checkPromise = mod.checkForServiceWorkerUpdates();
+    await flushMicrotasks();
+
+    holdGetRegistration = true;
+    installing.transitionTo("installed");
+    await flushMicrotasks();
+
+    // 別タブの skipWaiting で waiting を経ずに activating へ進んだ状況
+    registration.installing = null;
+    registration.active = installing;
+    installing.state = "activating";
+    releaseGetRegistration();
+
+    const result = await checkPromise;
+    assert.deepEqual(result, { status: "activating" });
+    assert.equal(states.at(-1).newVersionAvailable, false);
+    assert.equal(states.at(-1).isActivatingUpdate, true);
+    assert.equal(states.at(-1).isCheckingForUpdates, false);
+
+    installing.transitionTo("activated");
+    assert.equal(states.at(-1).isActivatingUpdate, false);
+  });
 });
 
 describe("serviceWorkerManager: 起動時二重更新チェック削減と単独読み込み", () => {
@@ -900,6 +975,42 @@ describe("serviceWorkerManager: fetchVersionFromSW / displaySiteVersion と read
     } finally {
       t.mock.timers.reset();
     }
+  });
+
+  test("GET_VERSION の postMessage 自体が例外を投げた場合は null を返す", async () => {
+    const active = createMockWorker("activated", {
+      onPostMessage() {
+        throw new Error("postMessage failed");
+      },
+    });
+    const registration = createMockRegistration({ active });
+
+    const { mod } = await setupSwTestEnv({ controller: active, registration });
+
+    const version = await mod.fetchVersionFromSW();
+    assert.equal(version, null);
+  });
+
+  test("GET_VERSION にエラー応答が返った場合は reject し、displaySiteVersion は表示を変えない", async () => {
+    const active = createMockWorker("activated", {
+      onPostMessage(data, transfer) {
+        if (data?.type === "GET_VERSION") {
+          transfer[0].postMessage({ error: "version unavailable" });
+        }
+      },
+    });
+    const registration = createMockRegistration({ active });
+    const siteVersionEl = { textContent: "initial" };
+
+    const { mod } = await setupSwTestEnv({
+      controller: active,
+      registration,
+      siteVersionElement: siteVersionEl,
+    });
+
+    await assert.rejects(mod.fetchVersionFromSW(), (error) => error === "version unavailable");
+    await assert.rejects(mod.displaySiteVersion());
+    assert.equal(siteVersionEl.textContent, "initial");
   });
 });
 
