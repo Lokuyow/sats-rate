@@ -20,6 +20,17 @@ export function getLocaleSeparators(locale) {
   return separators;
 }
 
+// 桁区切り文字を取り除く。区切り文字が空のロケールでも RegExp を組み立てないので
+// 構文エラーにならない（Issue #99）
+export function removeGroupSeparators(value, groupSeparator) {
+  return groupSeparator ? String(value).split(groupSeparator).join("") : String(value);
+}
+
+// 文字列中の桁区切り文字の個数を数える（区切り文字が空なら 0）
+export function countGroupSeparators(value, groupSeparator) {
+  return groupSeparator ? String(value).split(groupSeparator).length - 1 : 0;
+}
+
 // 指数表記の数値を通常の10進表記に展開する（例: "1e-8" → "0.00000001"）
 function expandExponentialNotation(numericString) {
   const value = Number(numericString);
@@ -54,13 +65,19 @@ export function parseInput(inputValue, locale) {
   // 全角数字・記号を半角にそろえる（例: "１００" → "100"）。区切り文字も同じ正規化形で照合する
   const groupSeparator = separators.groupSeparator.normalize("NFKC");
   const decimalSeparator = separators.decimalSeparator.normalize("NFKC");
-  const normalized = String(inputValue ?? "")
-    .normalize("NFKC")
-    .replace(new RegExp(`\\${groupSeparator}`, "g"), "")
-    .replace(decimalSeparator, ".");
+  const normalized = removeGroupSeparators(String(inputValue ?? "").normalize("NFKC"), groupSeparator).replace(decimalSeparator, ".");
 
   // 数字・小数点・指数表記に使う文字以外（通貨記号など）は除去する
-  const cleaned = normalized.replace(/[^0-9.eE+-]/g, "");
+  let cleaned = normalized.replace(/[^0-9.eE+-]/g, "");
+
+  // 小数点が複数ある場合は最初の 1 つだけを小数点として残し、残りは捨てる。
+  // 残したままだと整形時に 2 つ目以降の小数点より後ろの数字が消えてしまう
+  // （例: "1.2.3" → "1.2"）。小数点記号が "." 以外のロケールでは 2 つ目以降が
+  // 上の除去で既に捨てられており、その挙動にそろえる（Issue #99）
+  const firstDotIndex = cleaned.indexOf(".");
+  if (firstDotIndex !== -1) {
+    cleaned = cleaned.slice(0, firstDotIndex + 1) + cleaned.slice(firstDotIndex + 1).replaceAll(".", "");
+  }
 
   // 指数表記は文字を落として別の値にせず、通常の10進表記に展開して正しく解釈する
   if (/^(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$/.test(cleaned)) {
