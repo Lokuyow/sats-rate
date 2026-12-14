@@ -3,37 +3,30 @@ let customOptions = {
   btc: { maximumFractionDigits: 8, minimumFractionDigits: 0 },
 };
 
+const numberFormatCache = new Map();
 const localeSeparatorsCache = new Map();
 const normalizedSeparatorsCache = new Map();
-const numberFormatCache = new Map();
 const NON_NUMERIC_CHARS_REGEX = /[^0-9.eE+-]/g;
 const EXPONENTIAL_NOTATION_REGEX = /^(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$/;
 const INVALID_SIGN_OR_EXP_REGEX = /[eE+-]/;
 
 /**
- * ロケールと丸めオプションに応じた Intl.NumberFormat インスタンスをキャッシュして返す。
+ * ロケールと小数桁数ごとに Intl.NumberFormat をキャッシュして返す（Issue #99）。
+ * 数字は常にラテン数字（numberingSystem: "latn"）で整形する。
+ * キャッシュキーに含まれるのはここで受け取る 2 つの桁数だけなので、整形オプションを
+ * 増やすときはキャッシュキーにも加えること。
+ *
+ * @param {string} locale
+ * @param {{ minimumFractionDigits?: number, maximumFractionDigits?: number }} [fractionDigits]
+ * @returns {Intl.NumberFormat}
  */
-export function getNumberFormatter(locale, options = {}) {
-  const numberingSystem = options?.numberingSystem ?? "latn";
-  const minFD = options?.minimumFractionDigits;
-  const maxFD = options?.maximumFractionDigits;
-  const cacheKey = `${locale ?? ""}|${numberingSystem}|${minFD ?? ""}|${maxFD ?? ""}`;
-
+export function getNumberFormatter(locale, { minimumFractionDigits, maximumFractionDigits } = {}) {
+  const cacheKey = `${locale}|${minimumFractionDigits ?? ""}|${maximumFractionDigits ?? ""}`;
   let formatter = numberFormatCache.get(cacheKey);
-  if (formatter) {
-    return formatter;
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, { numberingSystem: "latn", minimumFractionDigits, maximumFractionDigits });
+    numberFormatCache.set(cacheKey, formatter);
   }
-
-  const formatOptions = { numberingSystem };
-  if (minFD !== undefined) {
-    formatOptions.minimumFractionDigits = minFD;
-  }
-  if (maxFD !== undefined) {
-    formatOptions.maximumFractionDigits = maxFD;
-  }
-
-  formatter = new Intl.NumberFormat(locale, formatOptions);
-  numberFormatCache.set(cacheKey, formatter);
   return formatter;
 }
 
@@ -49,19 +42,21 @@ export function getLocaleSeparators(locale) {
   };
 
   localeSeparatorsCache.set(locale, separators);
-  normalizedSeparatorsCache.set(locale, {
-    groupSeparator: separators.groupSeparator.normalize("NFKC"),
-    decimalSeparator: separators.decimalSeparator.normalize("NFKC"),
-  });
   return separators;
 }
 
+// 入力値と同じ NFKC 正規化形の区切り文字（parseInput 用）
 function getNormalizedLocaleSeparators(locale) {
-  let normalized = normalizedSeparatorsCache.get(locale);
-  if (!normalized) {
-    getLocaleSeparators(locale);
-    normalized = normalizedSeparatorsCache.get(locale);
+  if (normalizedSeparatorsCache.has(locale)) {
+    return normalizedSeparatorsCache.get(locale);
   }
+
+  const { groupSeparator, decimalSeparator } = getLocaleSeparators(locale);
+  const normalized = {
+    groupSeparator: groupSeparator.normalize("NFKC"),
+    decimalSeparator: decimalSeparator.normalize("NFKC"),
+  };
+  normalizedSeparatorsCache.set(locale, normalized);
   return normalized;
 }
 
@@ -175,11 +170,15 @@ export function formatCurrency(num, id, selectedLocale, shouldRound = true, sign
     }
   }
 
+  // significantDigits 未指定時の toPrecision(undefined) は丸めないので、そのまま使う
   let roundedNum = shouldRound && significantDigits !== undefined ? Number(num.toPrecision(significantDigits)) : num;
+  // -0 は "-0" と表示されるため 0 にそろえる（-0 === 0 は true なので、この代入で符号だけが消える）
   if (roundedNum === 0) {
     roundedNum = 0;
   }
 
+  // 通貨ごとの最大小数桁数を超える小数部は toFixed で丸めてから整形する
+  // （小数部の桁数は toString の結果の "." より後ろの文字数で数える）
   const currencyOption = customOptions[id];
   const maximumFractionDigits = currencyOption?.maximumFractionDigits;
   if (maximumFractionDigits !== undefined) {

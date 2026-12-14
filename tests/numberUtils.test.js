@@ -14,6 +14,7 @@ import {
   updateCustomOptions,
   removeGroupSeparators,
   countGroupSeparators,
+  getNumberFormatter,
 } from "../assets/js/numberUtils.js";
 
 describe("getLocaleSeparators", () => {
@@ -221,6 +222,20 @@ describe("桁区切り文字が空のロケール", () => {
   });
 });
 
+describe("getNumberFormatter", () => {
+  test("アラビア語圏などのロケールでもラテン数字で整形する", () => {
+    assert.equal(getNumberFormatter("ar-EG").format(1234.5), "1,234.5");
+  });
+
+  test("小数桁数を指定しないときは Intl の既定（最大 3 桁）で整形する", () => {
+    assert.equal(getNumberFormatter("en-US").format(1.23456), "1.235");
+  });
+
+  test("小数桁数の指定を反映する", () => {
+    assert.equal(getNumberFormatter("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(1), "1.00");
+  });
+});
+
 describe("formatCurrency", () => {
   test("sats は整数に整形し桁区切りを付ける", () => {
     assert.equal(formatCurrency(1000, "sats", "en-US"), "1,000");
@@ -257,6 +272,15 @@ describe("formatCurrency", () => {
   test("0 は \"0\" に整形する", () => {
     assert.equal(formatCurrency(0, "sats", "en-US"), "0");
     assert.equal(formatCurrency(0, "btc", "en-US"), "0");
+  });
+
+  test("-0 も \"-0\" ではなく \"0\" に整形する", () => {
+    assert.equal(formatCurrency(-0, "btc", "en-US"), "0");
+    assert.equal(formatCurrency(-0, "btc", "en-US", true, 8), "0");
+  });
+
+  test("ロケールにかかわらずラテン数字で整形する", () => {
+    assert.equal(formatCurrency(1234, "sats", "ar-EG"), "1,234");
   });
 
   test("文字列の数値も整形できる", () => {

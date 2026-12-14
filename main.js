@@ -34,9 +34,9 @@ let baseCurrencyValue = {};
 window.baseCurrencyValue = baseCurrencyValue;
 window.selectedLocale = selectedLocale;
 let selectedCurrencies = [];
-let currencyInputFields = [];
+// 通貨コード → 入力欄。毎入力の document.getElementById を避けるためのキャッシュ（Issue #99）
 let currencyInputElementMap = new Map();
-let activeInputFieldId = null;
+// 現在 last-input-field クラスを付けている入力欄（基準通貨が変わったときだけクラスを付け替える）
 let activeInputElement = null;
 let currentCurrencyValues = {};
 const externalScriptLoaders = new Map();
@@ -286,9 +286,10 @@ function updateBaseCurrencyValue(currency, value) {
   return numericValue;
 }
 
+// 通貨の入力欄を返す。キャッシュが無い・DOM から外れている場合だけ getElementById で引き直す
 function getCurrencyInputElement(currency) {
   const cached = currencyInputElementMap.get(currency);
-  if (cached && cached.isConnected !== false) {
+  if (cached?.isConnected) {
     return cached;
   }
 
@@ -367,11 +368,7 @@ async function initializeApp() {
 
   // UIを更新
   currencyInputElementMap = currencyManager.updateCurrencyInputs(selectedCurrencies);
-  activeInputFieldId = null;
   activeInputElement = null;
-
-  // inputs変数を更新
-  currencyInputFields = Array.from(currencyInputElementMap.values());
 
   // その他の初期化処理
   subscribeToServiceWorkerUpdates(({ newVersionAvailable: updateReady, isCheckingForUpdates, isActivatingUpdate }) => {
@@ -535,10 +532,7 @@ function updateGlobalCurrencyRates(rates) {
 }
 
 function setupInputFieldsEventListeners() {
-  currencyInputFields.forEach((element) => {
-    if (!element) return; // elementがnullでないことを保証
-    setupInputFieldEventListeners(element);
-  });
+  currencyInputElementMap.forEach((element) => setupInputFieldEventListeners(element));
 }
 
 async function handleOnline() {
@@ -930,16 +924,12 @@ function changeBackgroundColorFromId(id) {
     return;
   }
 
-  if (activeInputFieldId === id && activeInputElement === targetInput) {
+  if (activeInputElement === targetInput) {
     return;
   }
 
-  if (activeInputElement && activeInputElement !== targetInput) {
-    activeInputElement.classList.remove("last-input-field");
-  }
-
+  activeInputElement?.classList.remove("last-input-field");
   targetInput.classList.add("last-input-field");
-  activeInputFieldId = id;
   activeInputElement = targetInput;
 }
 

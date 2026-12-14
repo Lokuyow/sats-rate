@@ -42,6 +42,12 @@ describe("formatInputElement: 桁区切りとキャレット位置", () => {
     assert.deepEqual(format("10000", 0, { selectionEnd: 5 }), ["10,000", 0, 6]);
   });
 
+  // Issue #99 Step 3: 全選択の判定は区切り込みの値の長さで行う。区切りを除いた長さと
+  // 比べていたため、先頭からの部分選択を全選択と誤認していた
+  test("先頭からの部分選択は全選択として扱わない", () => {
+    assert.deepEqual(format("1,0000", 0, { selectionEnd: 5 }), ["10,000", 0, 0]);
+  });
+
   test("同じ値に 2 回続けて整形しても結果は変わらない（paste・input・keyup の重複発火に対して冪等）", () => {
     const element = { id: "usd", value: "1234567", selectionStart: 7, selectionEnd: 7 };
     formatInputElement(element, "en-US");

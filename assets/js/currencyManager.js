@@ -196,6 +196,7 @@ export class CurrencyManager {
     return Math.max(0, currentTime - lastUpdatedTimestamp) > 610;
   }
 
+  // 通貨ごとの入力行を描画し、通貨コード → 入力欄（<input>）の Map を返す
   updateCurrencyInputs(selectedCurrencies) {
     const container = document.querySelector(".currency-inputs-container");
     container.innerHTML = "";
@@ -209,10 +210,7 @@ export class CurrencyManager {
         return;
       }
 
-      const inputElement =
-        currencyInputField.querySelector?.("input.currency-input") ??
-        currencyInputField.children?.find?.((child) => child.tagName === "INPUT") ??
-        currencyInputField.children?.[1];
+      const inputElement = currencyInputField.querySelector("input.currency-input");
       if (inputElement) {
         inputElementMap.set(currency, inputElement);
       }
