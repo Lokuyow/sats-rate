@@ -1,4 +1,7 @@
 const SW_URL = "/sw.js";
+const INSTALL_OUTCOME_TIMEOUT_MS = 10000;
+const SW_READY_TIMEOUT_MS = 3000;
+const SW_VERSION_MESSAGE_TIMEOUT_MS = 3000;
 
 let newVersionAvailable = false;
 let isCheckingForUpdates = false;
@@ -14,6 +17,8 @@ let thisTabRequestedActivation = false;
 let knownRegistration = null;
 const updateListeners = new Set();
 const observedRegistrations = new WeakSet();
+const observedInstallingWorkers = new WeakSet();
+const observedActivatingWorkers = new WeakSet();
 
 function runAfterWindowLoad(callback) {
   if (document.readyState === "complete") {
@@ -38,12 +43,12 @@ function runWhenBrowserIdle(callback) {
 }
 
 function isServiceWorkerUsable() {
-  if (!("serviceWorker" in navigator)) {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
     console.warn("Service Worker is not supported in this browser.");
     return false;
   }
 
-  if (!isSecureContext) {
+  if (!globalThis.isSecureContext) {
     console.warn(
       "Service Worker registration skipped: Not in secure context (HTTP + private IP). " +
       "App works in offline-limited mode. For full PWA features, use HTTPS or localhost."
@@ -157,6 +162,37 @@ function handleControllerChange() {
   });
 
   reloadOnceAfterControllerChange();
+  thisTabRequestedActivation = false;
+}
+
+function observeActivatingWorker(worker) {
+  if (!worker || observedActivatingWorkers.has(worker)) {
+    return;
+  }
+
+  if (worker.state === "activated" || worker.state === "redundant") {
+    if (worker.state === "redundant") {
+      thisTabRequestedActivation = false;
+    }
+    updateState({ isActivatingUpdate: false });
+    return;
+  }
+
+  observedActivatingWorkers.add(worker);
+
+  const handleStateChange = () => {
+    if (worker.state !== "activated" && worker.state !== "redundant") {
+      return;
+    }
+
+    worker.removeEventListener("statechange", handleStateChange);
+    if (worker.state === "redundant") {
+      thisTabRequestedActivation = false;
+    }
+    updateState({ isActivatingUpdate: false });
+  };
+
+  worker.addEventListener("statechange", handleStateChange);
 }
 
 async function getLatestRegistration() {
@@ -177,40 +213,97 @@ async function getLatestRegistration() {
   return registration;
 }
 
-async function waitForInstallationOutcome(installingWorker) {
+async function waitForInstallationOutcome(installingWorker, timeoutMs = INSTALL_OUTCOME_TIMEOUT_MS) {
+  if (!installingWorker) {
+    return { status: "no-update" };
+  }
+
   return new Promise((resolve) => {
-    const finish = (status) => resolve({ status });
+    let settled = false;
+    let timeoutId = null;
 
-    if (installingWorker.state === "installed") {
-      getLatestRegistration().then((registration) => {
-        if (navigator.serviceWorker.controller && registration && registration.waiting) {
-          updateState({ newVersionAvailable: true });
-          finish("update-ready");
-          return;
-        }
+    const cleanup = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      installingWorker.removeEventListener("statechange", handleStateChange);
+    };
 
-        finish("no-update");
-      });
-      return;
-    }
+    const finish = (status) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({ status });
+    };
 
-    installingWorker.addEventListener("statechange", () => {
-      if (installingWorker.state === "installed") {
-        getLatestRegistration().then((registration) => {
-          if (navigator.serviceWorker.controller && registration && registration.waiting) {
-            updateState({ newVersionAvailable: true });
-            finish("update-ready");
-            return;
-          }
+    const evaluateState = () => {
+      const state = installingWorker.state;
 
-          finish("no-update");
-        });
-      } else if (installingWorker.state === "activating") {
+      if (state === "installed") {
+        getLatestRegistration()
+          .catch(() => null)
+          .then((registration) => {
+            if (settled) {
+              return;
+            }
+
+            if (navigator.serviceWorker.controller && registration && registration.waiting) {
+              updateState({ newVersionAvailable: true });
+              finish("update-ready");
+              return;
+            }
+
+            if (installingWorker.state === "activating") {
+              updateState({ newVersionAvailable: false, isActivatingUpdate: true });
+              observeActivatingWorker(installingWorker);
+              finish("activating");
+              return;
+            }
+
+            if (installingWorker.state === "activated") {
+              updateState({ newVersionAvailable: false, isActivatingUpdate: false });
+              finish("no-update");
+              return;
+            }
+
+            finish("no-update");
+          });
+        return;
+      }
+
+      if (state === "activating") {
         updateState({ newVersionAvailable: false, isActivatingUpdate: true });
-      } else if (installingWorker.state === "redundant") {
+        observeActivatingWorker(installingWorker);
+        finish("activating");
+        return;
+      }
+
+      if (state === "activated") {
+        updateState({ newVersionAvailable: false, isActivatingUpdate: false });
+        finish("no-update");
+        return;
+      }
+
+      if (state === "redundant") {
+        updateState({ isActivatingUpdate: false });
         finish("no-update");
       }
-    });
+    };
+
+    const handleStateChange = () => {
+      evaluateState();
+    };
+
+    installingWorker.addEventListener("statechange", handleStateChange);
+
+    timeoutId = setTimeout(() => {
+      finish("timeout");
+    }, timeoutMs);
+
+    evaluateState();
   });
 }
 
@@ -220,29 +313,52 @@ function syncWaitingUpdateState(registration) {
   }
 }
 
+function observeInstallingWorker(registration, installingWorker) {
+  if (!installingWorker || observedInstallingWorkers.has(installingWorker)) {
+    return;
+  }
+
+  if (installingWorker.state === "installed") {
+    syncWaitingUpdateState(registration);
+    return;
+  }
+
+  if (installingWorker.state === "activated" || installingWorker.state === "redundant") {
+    return;
+  }
+
+  observedInstallingWorkers.add(installingWorker);
+
+  const handleStateChange = () => {
+    if (installingWorker.state === "installed") {
+      syncWaitingUpdateState(registration);
+    }
+
+    if (
+      installingWorker.state === "installed" ||
+      installingWorker.state === "activated" ||
+      installingWorker.state === "redundant"
+    ) {
+      installingWorker.removeEventListener("statechange", handleStateChange);
+    }
+  };
+
+  installingWorker.addEventListener("statechange", handleStateChange);
+}
+
 function attachRegistrationListeners(registration) {
   rememberRegistration(registration);
+  syncWaitingUpdateState(registration);
+  observeInstallingWorker(registration, registration.installing);
 
   if (observedRegistrations.has(registration)) {
-    syncWaitingUpdateState(registration);
     return;
   }
 
   observedRegistrations.add(registration);
 
-  syncWaitingUpdateState(registration);
-
   registration.addEventListener("updatefound", () => {
-    const installingWorker = registration.installing;
-    if (!installingWorker) {
-      return;
-    }
-
-    installingWorker.addEventListener("statechange", () => {
-      if (installingWorker.state === "installed" && navigator.serviceWorker.controller && registration.waiting) {
-        updateState({ newVersionAvailable: true });
-      }
-    });
+    observeInstallingWorker(registration, registration.installing);
   });
 }
 
@@ -253,14 +369,33 @@ async function resolveUpdateReady() {
 }
 
 async function activateWaitingServiceWorker(registration) {
-  if (!registration.waiting) {
+  ensureControllerChangeListener();
+  ensurePageExitListener();
+
+  const waitingWorker = registration.waiting;
+  if (!waitingWorker) {
     updateState({ newVersionAvailable: false, isActivatingUpdate: false });
     return { status: "no-update" };
   }
 
+  // 初回訪問で後から SW v1 が clients.claim() で制御開始したタブでも、
+  // その後に手動で SW v2 を適用する場合は旧ページからの更新としてリロードできるようにする。
+  if (navigator.serviceWorker.controller) {
+    pageWasControlledAtSetup = true;
+  }
+
   updateState({ newVersionAvailable: false, isActivatingUpdate: true });
   thisTabRequestedActivation = true;
-  registration.waiting.postMessage({ type: "SKIP_WAITING" });
+  observeActivatingWorker(waitingWorker);
+
+  try {
+    waitingWorker.postMessage({ type: "SKIP_WAITING" });
+  } catch (error) {
+    thisTabRequestedActivation = false;
+    updateState({ isActivatingUpdate: false });
+    throw error;
+  }
+
   return { status: "activating" };
 }
 
@@ -403,13 +538,45 @@ export async function checkForServiceWorkerUpdates() {
   }
 }
 
+function waitForReadyRegistration(timeoutMs = SW_READY_TIMEOUT_MS) {
+  const readyPromise = navigator.serviceWorker?.ready;
+  if (!readyPromise || typeof readyPromise.then !== "function") {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const timeoutId = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+
+    const finish = (registration) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeoutId);
+      resolve(registration);
+    };
+
+    readyPromise.then(
+      (registration) => finish(registration ?? null),
+      () => finish(null)
+    );
+  });
+}
+
 export async function fetchVersionFromSW() {
   const registration = await initializeServiceWorker();
   if (!registration) {
     return null;
   }
 
-  const activeRegistration = registration.active ? registration : await navigator.serviceWorker.ready.catch(() => null);
+  const activeRegistration = registration.active ? registration : await waitForReadyRegistration();
   if (!activeRegistration || !activeRegistration.active) {
     return null;
   }
@@ -418,6 +585,11 @@ export async function fetchVersionFromSW() {
     const messageChannel = new MessageChannel();
     let settled = false;
 
+    const cleanupPort = () => {
+      messageChannel.port1.onmessage = null;
+      messageChannel.port1.close?.();
+    };
+
     // Fall back to null if the service worker does not respond in time,
     // so the promise never stays pending forever.
     const timeoutId = setTimeout(() => {
@@ -425,8 +597,9 @@ export async function fetchVersionFromSW() {
         return;
       }
       settled = true;
+      cleanupPort();
       resolve(null);
-    }, 3000);
+    }, SW_VERSION_MESSAGE_TIMEOUT_MS);
 
     const settle = (callback, value) => {
       if (settled) {
@@ -434,6 +607,7 @@ export async function fetchVersionFromSW() {
       }
       settled = true;
       clearTimeout(timeoutId);
+      cleanupPort();
       callback(value);
     };
 
@@ -445,7 +619,11 @@ export async function fetchVersionFromSW() {
       }
     };
 
-    activeRegistration.active.postMessage({ type: "GET_VERSION" }, [messageChannel.port2]);
+    try {
+      activeRegistration.active.postMessage({ type: "GET_VERSION" }, [messageChannel.port2]);
+    } catch {
+      settle(resolve, null);
+    }
   });
 }
 

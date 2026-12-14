@@ -116,21 +116,6 @@ self.addEventListener("message", (event) => {
     self.skipWaiting();
   }
 
-  if (event.data === "CHECK_UPDATE_STATUS") {
-    if (self.registration.waiting) {
-      event.source.postMessage({ type: "NEW_VERSION_INSTALLED" });
-    } else if (self.registration.installing) {
-      const worker = self.registration.installing;
-      worker.addEventListener("statechange", () => {
-        if (worker.state === "installed") {
-          event.source.postMessage({ type: "NEW_VERSION_INSTALLED" });
-        }
-      });
-    } else {
-      event.source.postMessage({ type: "NO_UPDATE_FOUND" });
-    }
-  }
-
   if ((event.data && event.data.type === "GET_VERSION") || (event.data && event.data.action === "getVersion")) {
     event.ports[0].postMessage({ version: SITE_VERSION });
   }
