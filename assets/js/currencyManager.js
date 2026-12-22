@@ -1,11 +1,12 @@
 import { loadJsonFromStorage } from "./storage.js";
 import { showNotification } from "./notification.js";
 import { isRateOutdated } from "./rateFreshness.js";
+import { fetchRates, getRateSource, isBackupRates, shouldKeepStoredRates } from "./rateSources.js";
 
-// CoinGecko API の応答がぶら下がっても初期化が止まらないようにするタイムアウト（ミリ秒）
-const FETCH_TIMEOUT_MS = 10000;
 const RATES_STORAGE_KEY = "currencyRatesLS";
 const NON_EXTERNAL_CURRENCIES = new Set(["sats", "btc"]);
+// 保存データのうち、通貨コードではないキー
+const RATE_METADATA_KEYS = new Set(["last_updated_at", "source_id"]);
 
 function isValidStoredRates(data) {
   return data !== null && typeof data === "object" && !Array.isArray(data);
@@ -29,6 +30,7 @@ export class CurrencyManager {
     this.currencySymbols = {};
     this.currencyRates = {};
     this.onRatesUpdate = null;
+    this.notifiedUnavailableCurrencies = [];
 
     CurrencyManager.instance = this;
   }
@@ -111,10 +113,18 @@ export class CurrencyManager {
 
     if (needFetchAPI) {
       try {
-        const currencyData = await this.fetchDataFromAPI(filteredCurrencies);
+        const currencyData = await fetchRates(filteredCurrencies);
+        if (shouldKeepStoredRates(storedData, currencyData, filteredCurrencies)) {
+          throw new Error(`Stored rates are better than the rates from ${getRateSource(currencyData).name}`);
+        }
         this.updateCurrencyRates(currencyData);
         localStorage.setItem(RATES_STORAGE_KEY, JSON.stringify(currencyData));
-        this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
+        const unavailableCurrencies = this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
+        // 自動更新のたびに同じ通知を出さないよう、新しく表示できなくなった通貨があるときだけ知らせる
+        if (unavailableCurrencies.some((currency) => !this.notifiedUnavailableCurrencies.includes(currency))) {
+          void this.notifyUnavailableCurrencies(unavailableCurrencies, currencyData);
+        }
+        this.notifiedUnavailableCurrencies = unavailableCurrencies;
         return { status: "fetched" };
       } catch (error) {
         console.error("Error fetching currency data:", error);
@@ -133,8 +143,9 @@ export class CurrencyManager {
       return true;
     }
     const lastUpdatedAt = storedData.last_updated_at;
-    const storedCurrencies = Object.keys(storedData).filter((key) => key !== "last_updated_at");
-    const unavailableCurrencies = this.loadUnavailableCurrencies(lastUpdatedAt);
+    const storedCurrencies = Object.keys(storedData).filter((key) => !RATE_METADATA_KEYS.has(key));
+    // 予備の取得元にない通貨は、ほかの取得元が使えるようになっていれば取れるので、開き直すたびに試す
+    const unavailableCurrencies = isBackupRates(storedData) ? [] : this.loadUnavailableCurrencies(lastUpdatedAt);
     const hasMissingCurrency = filteredCurrencies.some(
       (currency) => !storedCurrencies.includes(currency) && !unavailableCurrencies.includes(currency)
     );
@@ -148,7 +159,7 @@ export class CurrencyManager {
     const unavailableCurrencies = requestedCurrencies.filter((currency) => !(currency in currencyData));
     if (unavailableCurrencies.length === 0) {
       localStorage.removeItem("unavailableCurrenciesLS");
-      return;
+      return unavailableCurrencies;
     }
     localStorage.setItem(
       "unavailableCurrenciesLS",
@@ -157,6 +168,7 @@ export class CurrencyManager {
         last_updated_at: currencyData.last_updated_at,
       })
     );
+    return unavailableCurrencies;
   }
 
   loadUnavailableCurrencies(lastUpdatedAt) {
@@ -167,38 +179,28 @@ export class CurrencyManager {
     return stored.currencies;
   }
 
-  async fetchDataFromAPI(filteredCurrencies) {
-    const currenciesParam = filteredCurrencies.map((c) => c.toLowerCase()).join(",");
-    const url = `https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=${currenciesParam}&include_last_updated_at=true&precision=full`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-    try {
-      const response = await fetch(url, { signal: controller.signal });
-      console.log("API_URL", url);
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-      const data = await response.json();
-      if (!data?.bitcoin || typeof data.bitcoin !== "object") {
-        throw new Error("Invalid CoinGecko response: missing bitcoin data");
-      }
-      if (!Number.isFinite(data.bitcoin.last_updated_at)) {
-        throw new Error("Invalid CoinGecko response: last_updated_at is not a finite number");
-      }
-      return data.bitcoin;
-    } catch (error) {
-      if (error.name === "AbortError") {
-        throw new Error(`API request timed out after ${FETCH_TIMEOUT_MS} ms`);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  }
-
   updateCurrencyRates(currencyData) {
     this.currencyRates = currencyData;
     this.onRatesUpdate?.(this.currencyRates);
+  }
+
+  async waitForI18n() {
+    const i18n = window.vanilla_i18n_instance;
+    if (i18n?.ready && !i18n.isReady) {
+      await i18n.ready;
+    }
+    return i18n;
+  }
+
+  // 予備の取得元は一部の通貨しか扱わないことがあるため、金額を表示できない通貨を知らせる
+  async notifyUnavailableCurrencies(unavailableCurrencies, currencyData) {
+    const i18n = await this.waitForI18n();
+    const source = getRateSource(currencyData).name;
+    const currencies = unavailableCurrencies.map((currency) => currency.toUpperCase()).join(", ");
+    const message =
+      i18n?.translate("alerts.sourceMissingRates", { source, currencies }) ||
+      `取得元（${source}）にレートがないため、次の通貨の金額を表示できません: ${currencies}`;
+    showNotification(message, undefined, "right", { dismissible: true, position: "top" });
   }
 
   async handleFetchError(storedData, requestedCurrencies = []) {
@@ -206,10 +208,7 @@ export class CurrencyManager {
       this.updateCurrencyRates(storedData);
     }
 
-    const i18n = window.vanilla_i18n_instance;
-    if (i18n?.ready && !i18n.isReady) {
-      await i18n.ready;
-    }
+    const i18n = await this.waitForI18n();
 
     if (storedData) {
       let message = i18n?.translate("alerts.fetchErrorWithData") || "最新価格レートの取得に失敗しました。過去のデータを表示しています。";

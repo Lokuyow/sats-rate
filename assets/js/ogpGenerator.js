@@ -251,8 +251,9 @@ async function drawIcon(ctx) {
  * フッター（日付とクレジット）を描画
  * @param {CanvasRenderingContext2D} ctx
  * @param {number} timestampSec - UNIXタイムスタンプ（秒）
+ * @param {string} sourceName - レートの取得元の名前
  */
-function drawFooter(ctx, timestampSec) {
+function drawFooter(ctx, timestampSec, sourceName) {
     const footerY = CANVAS.HEIGHT - LAYOUT.FOOTER_Y_OFFSET;
     ctx.fillStyle = COLORS.FOOTER;
 
@@ -264,7 +265,7 @@ function drawFooter(ctx, timestampSec) {
     // クレジット（右寄せ）
     ctx.textAlign = 'right';
     ctx.font = `${FONTS.SIZE.FOOTER_CREDIT}px ${FONTS.FAMILY}`;
-    ctx.fillText('Source: CoinGecko', CANVAS.WIDTH - LAYOUT.CREDIT_X_OFFSET, footerY);
+    ctx.fillText(`Source: ${sourceName}`, CANVAS.WIDTH - LAYOUT.CREDIT_X_OFFSET, footerY);
 }
 
 // -----------------------------------------------------
@@ -277,9 +278,10 @@ function drawFooter(ctx, timestampSec) {
  * @param {string} baseNormalized - 基準通貨の正規化された値
  * @param {Array<{value: string, code: string}>} outputData - 出力通貨データ
  * @param {number} timestamp - レート取得時のUNIXタイムスタンプ（秒）
+ * @param {string} sourceName - レートの取得元の名前
  * @returns {Promise<HTMLCanvasElement>}
  */
-async function generateOgpCanvas(baseKey, baseNormalized, outputData, timestamp) {
+async function generateOgpCanvas(baseKey, baseNormalized, outputData, timestamp, sourceName) {
     const { canvas, ctx } = createCanvas();
 
     drawBackground(ctx);
@@ -287,7 +289,7 @@ async function generateOgpCanvas(baseKey, baseNormalized, outputData, timestamp)
     drawSeparator(ctx);
     drawOutputRows(ctx, outputData);
     await drawIcon(ctx);
-    drawFooter(ctx, timestamp);
+    drawFooter(ctx, timestamp, sourceName);
 
     return canvas;
 }
@@ -401,11 +403,12 @@ async function tryUploadToEndpoints(blob, endpoints) {
  * @param {string} baseNormalized - 基準通貨の正規化された値
  * @param {Array<{value: string, code: string}>} outputData - 出力通貨データ
  * @param {number} timestamp - レート取得時のUNIXタイムスタンプ（秒）
+ * @param {string} sourceName - レートの取得元の名前
  * @returns {Promise<string|null>} img_id または null
  */
-export async function generateAndUploadOgpImage(baseKey, baseNormalized, outputData, timestamp) {
+export async function generateAndUploadOgpImage(baseKey, baseNormalized, outputData, timestamp, sourceName) {
     try {
-        const canvas = await generateOgpCanvas(baseKey, baseNormalized, outputData, timestamp);
+        const canvas = await generateOgpCanvas(baseKey, baseNormalized, outputData, timestamp, sourceName);
         const blob = await canvasToBlob(canvas);
         const endpoints = getApiEndpoints();
 

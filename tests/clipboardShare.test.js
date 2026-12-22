@@ -738,6 +738,7 @@ describe("Issue #103: Web Share AbortError・非対応フォールバック・�
     lastUpdatedField = "sats",
     selectedCurrencies = ["sats", "btc", "jpy"],
     lastUpdatedTimestamp = 1700000000,
+    rateSourceName = "CoinGecko",
     loadOgpGeneratorModule,
   } = {}) {
     return {
@@ -746,6 +747,7 @@ describe("Issue #103: Web Share AbortError・非対応フォールバック・�
       parseInput: (v) => String(v).replaceAll(",", ""),
       selectedLocale: "en-US",
       lastUpdatedTimestamp,
+      rateSourceName,
       getLocaleSeparators: () => ({ groupSeparator: ",", decimalSeparator: "." }),
       loadOgpGeneratorModule,
     };
@@ -1012,6 +1014,27 @@ describe("Issue #103: Web Share AbortError・非対応フォールバック・�
     );
     assert.equal(uploadCalls, 4);
     assert.match(sharedUrls[5], /img_id=img-4/);
+  });
+
+  test("shareViaWebAPIEvent: 共有画像の出典に、表示中のレートの取得元を渡す", async () => {
+    env.addCurrencyRow("sats", "1000");
+    installGlobals(env, { secureContext: true, navigatorOverrides: { share: async () => {} } });
+
+    let uploadArgs;
+    await clipboardShare.shareViaWebAPIEvent(
+      createShareOptions({
+        selectedCurrencies: ["sats"],
+        rateSourceName: "CoinLore",
+        loadOgpGeneratorModule: async () => ({
+          prepareOgpData: () => ({ baseNormalized: "1000", outputData: [] }),
+          generateAndUploadOgpImage: async (...args) => {
+            uploadArgs = args;
+            return "img";
+          },
+        }),
+      })
+    );
+    assert.deepEqual(uploadArgs, ["sats", "1000", [], 1700000000, "CoinLore"]);
   });
 
   test("shareViaWebAPIEvent: OGP 生成が null や例外を返してもキャッシュせず次回再試行でき、ガードも解除される", async () => {

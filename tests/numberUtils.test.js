@@ -322,8 +322,8 @@ describe("updateCustomOptions", () => {
     assert.equal(formatCurrency(1.123456, "jpy", "en-US"), "1.12346");
   });
 
-  test("sats / btc / last_updated_at は更新対象に含まれない", () => {
-    updateCustomOptions({ sats: 99999, btc: 99999, last_updated_at: 123 });
+  test("sats / btc / last_updated_at / source_id は更新対象に含まれない", () => {
+    updateCustomOptions({ sats: 99999, btc: 99999, last_updated_at: 123, source_id: "coinlore" });
     // sats の整形（小数0桁）が変わっていないこと
     assert.equal(formatCurrency(1000.5, "sats", "en-US"), "1,001");
   });
