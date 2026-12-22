@@ -362,19 +362,17 @@ function recalculateAfterStartupFetch() {
 
 async function fetchRatesInBackgroundOnStartup() {
   setUpdatePricesBusyState(true);
-  let result;
   try {
-    result = await currencyManager.fetchCurrencyData(selectedCurrencies);
+    const result = await currencyManager.fetchCurrencyData(selectedCurrencies);
     recalculateAfterStartupFetch();
     return result;
   } catch (error) {
     console.error("An error occurred while fetching currency data in background:", error);
-    result = { status: "error", error };
-    return result;
+    return { status: "error", error };
   } finally {
     setUpdatePricesBusyState(false);
-    // 取得失敗時は即時の自動再取得を抑止し、再試行ループを起こさない（起動時に await していた従来と同じ判定）
-    checkAndUpdateElements({ allowAutoUpdate: result?.status !== "error" });
+    // 取得した直後なので、失敗した場合や、取得元の時刻が古い場合も、すぐには再取得しない
+    checkAndUpdateElements({ allowAutoUpdate: false });
   }
 }
 
@@ -537,7 +535,7 @@ function setupInputFieldsEventListeners() {
 }
 
 async function handleOnline() {
-  const fetchResult = await currencyManager.fetchCurrencyData(selectedCurrencies);
+  await currencyManager.fetchCurrencyData(selectedCurrencies);
   // 再取得に失敗して保存データに切り替わった場合も、金額欄の表示を
   // 現在のレートに合わせる（更新ボタン押下時と同じ再計算）
   if (lastUpdatedField) {
@@ -546,7 +544,7 @@ async function handleOnline() {
   void checkForServiceWorkerUpdates().catch((error) => {
     console.error("An error occurred while checking for updates after reconnecting:", error);
   });
-  checkAndUpdateElements({ allowAutoUpdate: fetchResult?.status !== "error" });
+  checkAndUpdateElements({ allowAutoUpdate: false });
 }
 
 function sanitizeSelectedCurrencies(candidateCurrencies) {

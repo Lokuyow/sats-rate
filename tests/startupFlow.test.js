@@ -519,6 +519,7 @@ async function bootMainApp(envOptions) {
   currencyManager.currencySymbols = {};
   currencyManager.currencyRates = {};
   currencyManager.onRatesUpdate = null;
+  currencyManager.notifiedUnavailableCurrencies = [];
 
   const env = createTestEnvironment(envOptions);
   // import が失敗しても環境は必ず後始末する。mod は import 完了後に代入される
@@ -1182,6 +1183,45 @@ describe("レート取得元の切り替え（CoinGecko → CoinLore → mempool
     assert.deepEqual(await currencyManager.fetchCurrencyData(["sats", "btc", "jpy", "krw"]), { status: "fetched" });
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(notification.innerHTML, "");
+  });
+
+  test("予備の取得元にない通貨があるときは、開き直すたびに取り直し、表示できなければ通貨名を知らせる", async () => {
+    const now = nowSec();
+    const storage = {
+      selectedCurrenciesLS: ["sats", "btc", "jpy", "krw"],
+      currencyRatesLS: { jpy: 15000000, last_updated_at: now - 60, source_id: "mempool" },
+      unavailableCurrenciesLS: { currencies: ["krw"], last_updated_at: now - 60 },
+    };
+    const mempool = { "mempool.space": { time: now - 60, JPY: 15000000 } };
+
+    const still = await bootMainApp({ storage, fetchHandler: respondByHost(mempool) });
+    await still.mod.getInitialRatesFetchPromise();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.match(still.env.document.getElementById("notification").innerHTML, /mempool\.space missing:KRW/);
+
+    const recovered = await bootMainApp({
+      storage,
+      fetchHandler: respondByHost({
+        ...mempool,
+        "api.coingecko.com": { bitcoin: { jpy: 15000000, krw: 140000000, last_updated_at: now - 30 } },
+      }),
+    });
+    await recovered.mod.getInitialRatesFetchPromise();
+    assert.equal(recovered.env.document.getElementById("krw").value, "140");
+    assert.equal(recovered.env.document.getElementById("rate-source").textContent, "CoinGecko");
+  });
+
+  test("取得元の時刻が古くても、起動時に続けて2回は問い合わせない", async () => {
+    const { env, mod } = await bootMainApp({
+      storage: { selectedCurrenciesLS: ["sats", "btc", "jpy"], autoUpdateEnabledLS: true },
+      fetchHandler: respondByHost({ "mempool.space": { time: nowSec() - 1800, JPY: 15000000 } }),
+    });
+    await mod.getInitialRatesFetchPromise();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.equal(env.document.getElementById("jpy").value, "15");
+    assert.equal(env.document.getElementById("update-prices").classList.contains("outdated"), true);
+    assert.deepEqual(env.getCalls().rateHosts, ALL_RATE_HOSTS);
   });
 
   test("予備の取得元では通貨が欠けるとき、90分以内の保存データがあればそれを表示し続ける", async () => {

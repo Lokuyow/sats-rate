@@ -2,7 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { defaultSources } from "../lib/btc-fiat-rate.js";
-import { getRateSource, shouldKeepStoredRates } from "../assets/js/rateSources.js";
+import { getRateSource, isBackupRates, shouldKeepStoredRates } from "../assets/js/rateSources.js";
 
 describe("レートの取得元", () => {
   test("優先順は CoinGecko → CoinLore → mempool.space", () => {
@@ -14,6 +14,12 @@ describe("レートの取得元", () => {
     for (const rates of [{ jpy: 1 }, { source_id: "unknown" }, {}, null]) {
       assert.equal(getRateSource(rates).name, "CoinGecko");
     }
+  });
+
+  test("isBackupRates: 保存データに source_id がなければ予備とはみなさない", () => {
+    assert.equal(isBackupRates({ jpy: 1 }), false);
+    assert.equal(isBackupRates({ source_id: "coingecko" }), false);
+    assert.equal(isBackupRates({ source_id: "mempool" }), true);
   });
 
   test("選べる通貨はすべて CoinLore でも扱える", () => {

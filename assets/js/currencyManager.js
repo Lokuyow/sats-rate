@@ -1,7 +1,7 @@
 import { loadJsonFromStorage } from "./storage.js";
 import { showNotification } from "./notification.js";
 import { isRateOutdated } from "./rateFreshness.js";
-import { fetchRates, getRateSource, shouldKeepStoredRates } from "./rateSources.js";
+import { fetchRates, getRateSource, isBackupRates, shouldKeepStoredRates } from "./rateSources.js";
 
 const RATES_STORAGE_KEY = "currencyRatesLS";
 const NON_EXTERNAL_CURRENCIES = new Set(["sats", "btc"]);
@@ -30,6 +30,7 @@ export class CurrencyManager {
     this.currencySymbols = {};
     this.currencyRates = {};
     this.onRatesUpdate = null;
+    this.notifiedUnavailableCurrencies = [];
 
     CurrencyManager.instance = this;
   }
@@ -116,14 +117,14 @@ export class CurrencyManager {
         if (shouldKeepStoredRates(storedData, currencyData, filteredCurrencies)) {
           throw new Error(`Stored rates are better than the rates from ${getRateSource(currencyData).name}`);
         }
-        const knownUnavailableCurrencies = this.loadUnavailableCurrencies(storedData?.last_updated_at);
         this.updateCurrencyRates(currencyData);
         localStorage.setItem(RATES_STORAGE_KEY, JSON.stringify(currencyData));
         const unavailableCurrencies = this.saveUnavailableCurrencies(filteredCurrencies, currencyData);
         // 自動更新のたびに同じ通知を出さないよう、新しく表示できなくなった通貨があるときだけ知らせる
-        if (unavailableCurrencies.some((currency) => !knownUnavailableCurrencies.includes(currency))) {
+        if (unavailableCurrencies.some((currency) => !this.notifiedUnavailableCurrencies.includes(currency))) {
           void this.notifyUnavailableCurrencies(unavailableCurrencies, currencyData);
         }
+        this.notifiedUnavailableCurrencies = unavailableCurrencies;
         return { status: "fetched" };
       } catch (error) {
         console.error("Error fetching currency data:", error);
@@ -143,7 +144,8 @@ export class CurrencyManager {
     }
     const lastUpdatedAt = storedData.last_updated_at;
     const storedCurrencies = Object.keys(storedData).filter((key) => !RATE_METADATA_KEYS.has(key));
-    const unavailableCurrencies = this.loadUnavailableCurrencies(lastUpdatedAt);
+    // 予備の取得元にない通貨は、ほかの取得元が使えるようになっていれば取れるので、開き直すたびに試す
+    const unavailableCurrencies = isBackupRates(storedData) ? [] : this.loadUnavailableCurrencies(lastUpdatedAt);
     const hasMissingCurrency = filteredCurrencies.some(
       (currency) => !storedCurrencies.includes(currency) && !unavailableCurrencies.includes(currency)
     );
