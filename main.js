@@ -8,6 +8,7 @@ import {
   loadAutoUpdateEnabled,
   saveAutoUpdateEnabled,
 } from "./assets/js/rateFreshness.js";
+import { getRateSource } from "./assets/js/rateSources.js";
 import { loadJsonFromStorage } from "./assets/js/storage.js";
 import { showNotification } from "./assets/js/notification.js";
 import { setupPosDialogHandlers } from "./assets/js/posDialogHandlers.js";
@@ -519,6 +520,16 @@ function updateGlobalCurrencyRates(rates) {
   updateStoredCurrencyRates(rates);
   updateCustomOptions(currencyRates);
   updateLastUpdated(currencyRates.last_updated_at);
+  updateRateSourceCredit(currencyRates);
+}
+
+// フッターの「データ提供」を、表示中のレートの取得元に合わせる
+function updateRateSourceCredit(rates) {
+  const rateSourceLink = document.getElementById("rate-source");
+  if (!rateSourceLink) return;
+  const { name, credit } = getRateSource(rates);
+  rateSourceLink.textContent = name;
+  rateSourceLink.href = credit.url;
 }
 
 function setupInputFieldsEventListeners() {
@@ -1009,6 +1020,7 @@ async function handleShareViaWebAPI(event) {
       parseInput,
       selectedLocale,
       lastUpdatedTimestamp,
+      rateSourceName: getRateSource(currencyRates).name,
       getLocaleSeparators,
     },
     event

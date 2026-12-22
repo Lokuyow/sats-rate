@@ -46,7 +46,11 @@ https://osats.money/?{デフォルト入力値のクエリ}&{小数点記号の�
 
 ## 価格レート取得先
 
-[CoinGecko](https://www.coingecko.com/ja)
+次の順に試し、最初に使えた取得元のレートを表示します。平均はとらず、複数の取得元のレートを混ぜることもありません。
+
+1. [CoinGecko](https://www.coingecko.com/en/api/)
+2. [CoinLore](https://www.coinlore.com/)
+3. [mempool.space](https://mempool.space/)（USD、EUR、GBP、CAD、CHF、AUD、JPY のみ）
 
 ※ 対ビットコインレートのみ取得しています。ビットコインが関与しない通貨ペアのレートはビットコインとのペアを組み合わせて間接的に算出しています。直接の市場レートとは誤差があります。
 
@@ -79,6 +83,9 @@ https://osats.money/?{デフォルト入力値のクエリ}&{小数点記号の�
   - MIT License
   - Copyright (c) 2016 Box Factura
   - https://github.com/BoxFactura/pulltorefresh.js/blob/master/LICENSE.txt
+- `./lib/btc-fiat-rate.js`
+  - MIT License
+  - Copyright (c) 2026 Lokuyow
 - `./assets/images/cryptocurrency-icons`
   - https://github.com/spothq/cryptocurrency-icons/blob/master/LICENSE.md
 - `./assets/images/flags`

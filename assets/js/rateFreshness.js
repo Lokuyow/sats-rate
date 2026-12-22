@@ -7,7 +7,7 @@ export const RATE_RETRY_DELAY_MS = RATE_FRESHNESS_THRESHOLD_SECONDS * 1000 + RAT
 export const AUTO_UPDATE_STORAGE_KEY = "autoUpdateEnabledLS";
 
 /**
- * 外部レート（CoinGecko）の取得が必要な通貨が含まれているかを判定する。
+ * 外部レートの取得が必要な通貨が含まれているかを判定する。
  */
 export function hasExternalCurrencies(selectedCurrencies) {
   return Array.isArray(selectedCurrencies) && selectedCurrencies.some((currency) => currency !== "sats" && currency !== "btc");

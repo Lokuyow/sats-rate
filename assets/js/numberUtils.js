@@ -148,7 +148,7 @@ export function parseInput(inputValue, locale) {
 
 export function updateCustomOptions(rates) {
   for (const [key, value] of Object.entries(rates)) {
-    if (key === "sats" || key === "btc" || key === "last_updated_at") continue;
+    if (key === "sats" || key === "btc" || key === "last_updated_at" || key === "source_id") continue;
 
     let integerDigits = Math.floor(value).toString().length;
     let maximumFractionDigits = 11 - integerDigits;

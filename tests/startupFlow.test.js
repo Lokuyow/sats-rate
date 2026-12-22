@@ -12,6 +12,8 @@ const currenciesJsonText = fs.readFileSync(
   "utf8"
 );
 
+const ALL_RATE_HOSTS = ["api.coingecko.com", "api.coinlore.net", "mempool.space"];
+
 const activeDeferreds = new Set();
 
 function createDeferred() {
@@ -373,6 +375,7 @@ function createTestEnvironment({
   const updatePrices = addEl(body, "button", "update-prices");
   addEl(updatePrices, "svg", "");
   addEl(body, "div", "last-updated");
+  addEl(body, "a", "rate-source");
   addEl(body, "button", "saveDefaultValuesButton");
   addEl(body, "button", "checkForUpdateBtn");
   addEl(body, "span", "buttonLabel");
@@ -425,6 +428,9 @@ function createTestEnvironment({
         if (key === "alerts.fetchErrorMissingRates") {
           return `missing:${params.currencies}`;
         }
+        if (key === "alerts.sourceMissingRates") {
+          return `${params.source} missing:${params.currencies}`;
+        }
         return key;
       },
       _translationData: {},
@@ -465,6 +471,7 @@ function createTestEnvironment({
 
   let currenciesCalls = 0;
   let coingeckoCalls = 0;
+  const rateHosts = [];
 
   globalThis.fetch = async (url, options) => {
     const urlStr = String(url);
@@ -476,7 +483,9 @@ function createTestEnvironment({
       };
     }
 
-    coingeckoCalls += 1;
+    const { host } = new URL(urlStr);
+    rateHosts.push(host);
+    if (host === "api.coingecko.com") coingeckoCalls += 1;
     if (fetchHandler) {
       return fetchHandler(urlStr, options, coingeckoCalls);
     }
@@ -490,7 +499,7 @@ function createTestEnvironment({
     localStorage,
     alerts,
     replaceStateCalls,
-    getCalls: () => ({ currenciesCalls, coingeckoCalls }),
+    getCalls: () => ({ currenciesCalls, coingeckoCalls, rateHosts }),
     cleanup() {
       document.hidden = true;
       document.dispatchEvent({ type: "visibilitychange" });
@@ -1027,8 +1036,8 @@ describe("起動時の非同期レート取得と Stale-While-Revalidate フロ�
     const updatePrices = env.document.getElementById("update-prices");
     assert.equal(updatePrices.classList.contains("outdated"), true);
     assert.equal(updatePrices.classList.contains("updating"), false);
-    // autoUpdateEnabled=true でも失敗直後に再取得ループしない（1回のみ）
-    assert.equal(env.getCalls().coingeckoCalls, 1);
+    // autoUpdateEnabled=true でも失敗直後に再取得ループしない（各取得元に1回のみ）
+    assert.deepEqual(env.getCalls().rateHosts, ALL_RATE_HOSTS);
   });
 
   test("制約3: 取得失敗時（キャッシュなし）にエラーダイアログを出し、法定通貨は「—」のままで再試行ループしない", async () => {
@@ -1055,7 +1064,7 @@ describe("起動時の非同期レート取得と Stale-While-Revalidate フロ�
     assert.equal(env.document.getElementById("jpy").value, "—");
     assert.equal(env.document.getElementById("update-prices").classList.contains("outdated"), true);
     assert.equal(env.document.getElementById("update-prices").classList.contains("updating"), false);
-    assert.equal(env.getCalls().coingeckoCalls, 1);
+    assert.deepEqual(env.getCalls().rateHosts, ALL_RATE_HOSTS);
   });
 
   test("制約4: sats / btc のみ選択時はキャッシュ有無にかかわらず外部 API を呼ばず即時換算できる（Issue #11）", async () => {
@@ -1089,5 +1098,105 @@ describe("起動時の非同期レート取得と Stale-While-Revalidate フロ�
       env.cleanup();
       activeCleanups.pop();
     }
+  });
+});
+
+describe("レート取得元の切り替え（CoinGecko → CoinLore → mempool.space）", () => {
+  const jsonResponse = (body) => ({ ok: true, status: 200, json: async () => body });
+  const refused = { ok: false, status: 429, json: async () => ({}) };
+  const nowSec = () => Math.floor(Date.now() / 1000);
+
+  // ホストごとの応答を返す。指定のないホストは 429 を返す
+  const respondByHost = (bodies) => async (url) => {
+    const body = bodies[new URL(url).host];
+    return body ? jsonResponse(body) : refused;
+  };
+
+  const coinloreBody = (prices, updatedSec) => ({
+    data: { 90: { prices } },
+    meta: { synced_at: new Date(updatedSec * 1000).toISOString() },
+  });
+
+  test("CoinGecko に断られたら CoinLore のレートを使い、フッターの出典と保存データも合わせる", async () => {
+    const now = nowSec();
+    const { env, mod } = await bootMainApp({
+      storage: { selectedCurrenciesLS: ["sats", "btc", "jpy"] },
+      fetchHandler: respondByHost({ "api.coinlore.net": coinloreBody({ JPY: "15000000.00" }, now - 60) }),
+    });
+    assert.deepEqual(await mod.getInitialRatesFetchPromise(), { status: "fetched" });
+
+    assert.equal(env.document.getElementById("jpy").value, "15");
+    assert.equal(env.document.getElementById("rate-source").textContent, "CoinLore");
+    assert.equal(env.document.getElementById("rate-source").href, "https://www.coinlore.com/");
+    assert.deepEqual(JSON.parse(env.localStorage.getItem("currencyRatesLS")), {
+      jpy: 15000000,
+      last_updated_at: now - 60,
+      source_id: "coinlore",
+    });
+    assert.deepEqual(env.alerts, []);
+    assert.deepEqual(env.getCalls().rateHosts, ["api.coingecko.com", "api.coinlore.net"]);
+  });
+
+  test("source_id のない保存データ（以前の版）はそのまま使い、出典を CoinGecko とする", async () => {
+    const { env } = await bootMainApp({
+      storage: {
+        selectedCurrenciesLS: ["sats", "btc", "jpy"],
+        currencyRatesLS: { jpy: 15000000, last_updated_at: nowSec() - 60 },
+      },
+    });
+
+    assert.equal(env.document.getElementById("jpy").value, "15");
+    assert.equal(env.document.getElementById("rate-source").textContent, "CoinGecko");
+    assert.deepEqual(env.getCalls().rateHosts, []);
+  });
+
+  test("予備の取得元で保存したデータは、再訪時も source_id を通貨と誤らず出典を引き継ぐ", async () => {
+    const { env } = await bootMainApp({
+      storage: {
+        selectedCurrenciesLS: ["sats", "btc", "jpy"],
+        currencyRatesLS: { jpy: 15000000, last_updated_at: nowSec() - 60, source_id: "mempool" },
+      },
+    });
+
+    assert.equal(env.document.getElementById("jpy").value, "15");
+    assert.equal(env.document.getElementById("rate-source").textContent, "mempool.space");
+    assert.deepEqual(env.getCalls().rateHosts, []);
+  });
+
+  test("mempool.space にない通貨は「—」にして通貨名を知らせ、更新のたびに同じ通知を繰り返さない", async () => {
+    const now = nowSec();
+    const { env, mod } = await bootMainApp({
+      storage: { selectedCurrenciesLS: ["sats", "btc", "jpy", "krw"], autoUpdateEnabledLS: false },
+      fetchHandler: respondByHost({ "mempool.space": { time: now - 700, JPY: 15000000 } }),
+    });
+    await mod.getInitialRatesFetchPromise();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(env.document.getElementById("jpy").value, "15");
+    assert.equal(env.document.getElementById("krw").value, "—");
+    assert.equal(env.document.getElementById("rate-source").textContent, "mempool.space");
+    const notification = env.document.getElementById("notification");
+    assert.match(notification.innerHTML, /mempool\.space missing:KRW/);
+
+    notification.innerHTML = "";
+    assert.deepEqual(await currencyManager.fetchCurrencyData(["sats", "btc", "jpy", "krw"]), { status: "fetched" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(notification.innerHTML, "");
+  });
+
+  test("予備の取得元では通貨が欠けるとき、90分以内の保存データがあればそれを表示し続ける", async () => {
+    const now = nowSec();
+    const stored = { jpy: 15000000, krw: 140000000, last_updated_at: now - 1200 };
+    const { env, mod } = await bootMainApp({
+      storage: { selectedCurrenciesLS: ["sats", "btc", "jpy", "krw"], currencyRatesLS: stored },
+      fetchHandler: respondByHost({ "mempool.space": { time: now - 60, JPY: 16000000 } }),
+    });
+    const result = await mod.getInitialRatesFetchPromise();
+
+    assert.equal(result.status, "error");
+    assert.equal(env.document.getElementById("krw").value, "140");
+    assert.equal(env.document.getElementById("rate-source").textContent, "CoinGecko");
+    assert.match(env.document.getElementById("notification").innerHTML, /alerts\.fetchErrorWithData/);
+    assert.deepEqual(JSON.parse(env.localStorage.getItem("currencyRatesLS")), stored);
   });
 });

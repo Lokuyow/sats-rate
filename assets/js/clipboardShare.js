@@ -280,6 +280,7 @@ function buildOgpCacheKey(lastUpdatedField, baseNormalized, outputData, lastUpda
  * @param {function} options.parseInput - 入力値パース関数
  * @param {string} options.selectedLocale - 選択されたロケール
  * @param {number} options.lastUpdatedTimestamp - 最終更新タイムスタンプ
+ * @param {string} options.rateSourceName - レートの取得元の名前
  * @param {function} options.getLocaleSeparators - ロケール区切り文字取得関数
  * @param {function} [options.loadOgpGeneratorModule] - テスト用 OGP モジュールローダー
  * @param {Event} event - イベントオブジェクト
@@ -291,6 +292,7 @@ export async function shareViaWebAPIEvent(options, event) {
         parseInput,
         selectedLocale,
         lastUpdatedTimestamp,
+        rateSourceName,
         getLocaleSeparators,
         loadOgpGeneratorModule = getOgpGeneratorModule,
     } = options;
@@ -333,7 +335,8 @@ export async function shareViaWebAPIEvent(options, event) {
                     lastUpdatedField,
                     baseNormalized,
                     outputData,
-                    lastUpdatedTimestamp
+                    lastUpdatedTimestamp,
+                    rateSourceName
                 );
                 if (imgId) {
                     lastUploadedOgp = { key: cacheKey, imgId };
