@@ -308,7 +308,6 @@ describe("60 通貨入力パイプライン統合テスト（main.js）", () => 
       "lightning-address-form",
       "lightning-invoice-dialog",
       "lightning-invoice-close-button",
-      "nostr-zap-target",
       "notification",
     ].forEach((id) => {
       const el = createElement("div");

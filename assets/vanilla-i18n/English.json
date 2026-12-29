@@ -30,7 +30,6 @@
   },
   "zap": {
     "subject": "Zap (Tipping)",
-    "list": "Zap List",
     "what": "Zaps?"
   },
   "recommend": {
@@ -171,7 +170,6 @@
     "checkForUpdate": "Check for updates",
     "setLightningAddress": "Set Receiving Lightning Address",
     "shareWebAPI": "Share Results via WebAPI",
-    "copyToClipboard": "Copy Results to Clipboard",
-    "zapButton": "Zap (bitcoin tipping) Button"
+    "copyToClipboard": "Copy Results to Clipboard"
   }
 }

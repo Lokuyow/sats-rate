@@ -74,10 +74,6 @@ https://osats.money/?{デフォルト入力値のクエリ}&{小数点記号の�
 
 以下のファイルについては個別の著作権宣言が適用されます。
 
-- `./lib/nostr-zap@1.1.0.js`
-  - MIT License
-  - Copyright (c) 2023 Sam Samskies.
-  - https://github.com/SamSamskies/nostr-zap/blob/main/LICENSE
 - `./lib/sortable@1.15.2.js`
   - MIT License
   - Copyright (c) 2019 All contributors to Sortable

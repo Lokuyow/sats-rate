@@ -655,16 +655,22 @@ section {
   }
 }
 
-.zap-flex {
+.zap-widget {
   display: flex;
-  justify-content: space-evenly;
+  flex-direction: column;
   align-items: center;
+  gap: 8px;
   max-width: 496px;
   margin: auto;
-  padding: 0 8px;
+  padding: 0 12px;
 
-  & #nostr-zap-target,
-  & button,
+  & any-zap {
+    display: block;
+    width: 100%;
+    /* スクリプトの読み込み前から一行分の高さを確保する */
+    min-height: 34px;
+  }
+
   & a {
     display: flex;
     align-items: center;
@@ -674,35 +680,7 @@ section {
     border: 0;
     height: 54px;
     width: 100%;
-    margin: 0 4px;
-    padding: 0;
   }
-}
-
-.nostr-zap-dialog {
-  color-scheme: normal;
-}
-
-#nostr-zap-target .bolt-solid {
-  width: 20px;
-  height: 20px;
-  mask-image: url("../images/bolt-solid.svg");
-  mask-repeat: no-repeat;
-  mask-size: contain;
-  mask-position: center;
-  background-color: var(--svg-color);
-  margin-left: 3px;
-}
-
-.list-ol-solid {
-  width: 20px;
-  height: 20px;
-  mask-image: url("../images/list-ol-solid.svg");
-  mask-repeat: no-repeat;
-  mask-size: contain;
-  mask-position: center;
-  background-color: var(--svg-color);
-  margin-left: 8px;
 }
 
 .links {

@@ -30,7 +30,6 @@
   },
   "zap": {
     "subject": "Zap（投げ銭）",
-    "list": "Zap一覧",
     "what": "Zapとは"
   },
   "recommend": {
@@ -171,7 +170,6 @@
     "checkForUpdate": "更新をチェック",
     "setLightningAddress": "受取ライトニングアドレスの設定",
     "shareWebAPI": "計算結果をWebAPIで共有",
-    "copyToClipboard": "計算結果をクリップボードにコピー",
-    "zapButton": "Zap(ビットコインの投げ銭)ボタン"
+    "copyToClipboard": "計算結果をクリップボードにコピー"
   }
 }

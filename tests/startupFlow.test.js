@@ -256,7 +256,6 @@ class StubElement {
       selectors.some((sel) => {
         if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
         if (sel.startsWith("#")) return el.id === sel.slice(1);
-        if (sel === "button[data-nzv-id]") return el.tagName === "BUTTON" && el.attributes.has("data-nzv-id");
         if (sel === "svg") return el.tagName === "SVG";
         if (/^[a-z]+\.[\w-]+$/i.test(sel)) {
           const [tag, cls] = sel.split(".");
