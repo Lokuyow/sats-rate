@@ -566,4 +566,32 @@ describe("60 通貨入力パイプライン統合テスト（main.js）", () => 
     assert.equal(btc.value, "1");
     assert.equal(sats.classList.contains("last-input-field"), true);
   });
+
+  test("アプリから戻った直後の最初のクリックだけ全選択し、戻って入力を始めた後は全選択しない", async () => {
+    const usd = elementsById.get("usd");
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const leaveAndReturn = async () => {
+      documentMock.hidden = true;
+      await documentMock.dispatchDocumentEvent("visibilitychange");
+      documentMock.hidden = false;
+      await documentMock.dispatchDocumentEvent("visibilitychange");
+    };
+    const clickWithCaret = async () => {
+      usd.setSelectionRange(1, 1);
+      usd.dispatchEvent({ type: "click" });
+      await tick();
+      return [usd.selectionStart, usd.selectionEnd];
+    };
+
+    usd.value = "1,234";
+    assert.deepEqual(await clickWithCaret(), [1, 1]);
+
+    await leaveAndReturn();
+    assert.deepEqual(await clickWithCaret(), [0, 5]);
+    assert.deepEqual(await clickWithCaret(), [1, 1]);
+
+    await leaveAndReturn();
+    usd.dispatchEvent({ type: "input" });
+    assert.deepEqual(await clickWithCaret(), [1, 1]);
+  });
 });

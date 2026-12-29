@@ -1,6 +1,6 @@
 self.__OSATS_SW_MANIFEST = {
   "version": "2.41.2",
-  "revision": "ef5ddff405d3",
+  "revision": "a684a8943edb",
   "assets": [
     "/assets/css/common.css",
     "/assets/css/currencies.css",
@@ -247,7 +247,7 @@ self.__OSATS_SW_MANIFEST = {
     "/lib/pulltorefresh.umd.min.js": "0899958d22f4",
     "/lib/sortable@1.15.2.js": "dcddba5de2d6",
     "/lib/vanilla-i18n.min.js": "7b496c249c2c",
-    "/main.js": "91e44f0b635c",
+    "/main.js": "5630b4ea2af9",
     "/manifest.json": "88bf5c4f2bcd",
     "/what-are-zaps/index.html": "5b63bca0bf72"
   }
