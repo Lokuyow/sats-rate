@@ -20,13 +20,6 @@ import {
   scheduleServiceWorkerInitialization,
   subscribeToServiceWorkerUpdates,
 } from "./assets/js/serviceWorkerManager.js";
-import {
-  ZAP_SCRIPT_URLS,
-  createExternalScriptLoader,
-  createOriginPreconnector,
-  createZapReadyFunctions,
-  setupLazyLoadedZapButton,
-} from "./assets/js/zapLazyLoader.js";
 
 const BASE_URL = "https://osats.money/";
 const dateTimeFormatOptions = {
@@ -51,17 +44,6 @@ let currencyInputElementMap = new Map();
 // 現在 last-input-field クラスを付けている入力欄（基準通貨が変わったときだけクラスを付け替える）
 let activeInputElement = null;
 let currentCurrencyValues = {};
-const loadExternalScript = createExternalScriptLoader(document);
-const preconnectOrigin = createOriginPreconnector(document);
-const {
-  ensureZapButtonReady,
-  ensureZapViewReady,
-  isZapButtonReady,
-  isZapViewReady,
-} = createZapReadyFunctions({
-  win: window,
-  loadScript: loadExternalScript,
-});
 let clipboardShareModulePromise = null;
 let clipboardShareModule = null;
 const delegatedClipboardContainers = new WeakSet();
@@ -174,17 +156,9 @@ async function updateLightningUiPlaceholder() {
   lightningAddressOutput.value = noAddressMessage;
 }
 
-function setupLazyLoadedZapHandlers() {
-  setupLazyLoadedZapButton(document.getElementById("nostr-zap-target"), ensureZapButtonReady, {
-    isReady: isZapButtonReady,
-    onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zap),
-  });
-  document.querySelectorAll("button[data-nzv-id]").forEach((button) => {
-    setupLazyLoadedZapButton(button, ensureZapViewReady, {
-      isReady: isZapViewReady,
-      onIntent: () => preconnectOrigin(ZAP_SCRIPT_URLS.zapView),
-    });
-  });
+// Zap ウィジェット（anyzap）の表示言語をサイトの言語切り替えに合わせる
+function syncZapWidgetLanguage() {
+  document.querySelector("any-zap")?.setAttribute("lang", document.documentElement.lang === "en" ? "en" : "ja");
 }
 
 function replaceBaseCurrencyValue(nextBaseCurrencyValue) {
@@ -274,8 +248,9 @@ export async function initializeApp() {
   initialRatesFetchPromise = null;
   updateStoredCurrencyRates({});
 
-  // 静的HTML上の Zap ボタンは通貨レート取得を待たずに即時操作可能にする
-  setupLazyLoadedZapHandlers();
+  // 静的HTML上の Zap ウィジェットの言語は通貨レート取得を待たずに合わせる
+  syncZapWidgetLanguage();
+  window.addEventListener("languageChange", syncZapWidgetLanguage);
 
   // CurrencyManagerのインスタンスを作成
   currencyManager.setRatesUpdateCallback(updateGlobalCurrencyRates);
