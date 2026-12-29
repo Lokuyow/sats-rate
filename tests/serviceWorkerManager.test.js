@@ -1069,10 +1069,10 @@ describe("serviceWorkerManager / main.js / sw.js / サブページ統合契約",
     assert.equal(startupBlockMatch[0].includes("checkForServiceWorkerUpdates"), false);
     assert.equal(startupBlockMatch[0].includes("displaySiteVersion"), true);
 
-    // オンライン復帰と手動更新ボタンでは引き続き利用する
+    // オンライン復帰・アプリへの復帰・手動更新ボタンでは引き続き利用する
     assert.equal(mainSource.includes("handleOnline"), true);
     assert.equal(mainSource.includes("checkForUpdates"), true);
-    assert.equal(mainSource.match(/checkForServiceWorkerUpdates\(/g)?.length, 2);
+    assert.equal(mainSource.match(/checkForServiceWorkerUpdates\(/g)?.length, 3);
   });
 
   test("/currencies/ と /what-are-zaps/ の HTML が serviceWorkerManager.js を読み込んでいる", () => {

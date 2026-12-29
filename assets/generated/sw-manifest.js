@@ -1,6 +1,6 @@
 self.__OSATS_SW_MANIFEST = {
   "version": "2.41.3",
-  "revision": "5b548b68d7d6",
+  "revision": "0e3367ce07a7",
   "assets": [
     "/assets/css/common.css",
     "/assets/css/currencies.css",
@@ -58,7 +58,6 @@ self.__OSATS_SW_MANIFEST = {
     "/currencies/index.html",
     "/index.html",
     "/lib/btc-fiat-rate.js",
-    "/lib/pulltorefresh.umd.min.js",
     "/lib/sortable@1.15.2.js",
     "/lib/vanilla-i18n.min.js",
     "/main.js",
@@ -126,7 +125,7 @@ self.__OSATS_SW_MANIFEST = {
     "/assets/images/flags/emoji_u1f1ff_1f1e6.svg"
   ],
   "assetHashes": {
-    "/assets/css/common.css": "4286097a749b",
+    "/assets/css/common.css": "158f0c1a90c0",
     "/assets/css/currencies.css": "2f8162f5a766",
     "/assets/css/main.css": "4b7a463c98bc",
     "/assets/css/what-are-zaps.css": "fc9363d87346",
@@ -235,15 +234,14 @@ self.__OSATS_SW_MANIFEST = {
     "/assets/js/rateSources.js": "5a4e862f2e1e",
     "/assets/js/serviceWorkerManager.js": "a6943ddcf47f",
     "/assets/js/storage.js": "82b5cf357e54",
-    "/assets/vanilla-i18n/English.json": "1b75e2ba46d9",
-    "/assets/vanilla-i18n/日本語.json": "73f0d8425325",
+    "/assets/vanilla-i18n/English.json": "e50ed1c03a6b",
+    "/assets/vanilla-i18n/日本語.json": "feb17d72591f",
     "/currencies/index.html": "00042350fd28",
-    "/index.html": "a38d754ab3bd",
+    "/index.html": "054d1b7f81bb",
     "/lib/btc-fiat-rate.js": "b5ba144dab66",
-    "/lib/pulltorefresh.umd.min.js": "0899958d22f4",
     "/lib/sortable@1.15.2.js": "dcddba5de2d6",
     "/lib/vanilla-i18n.min.js": "7b496c249c2c",
-    "/main.js": "74aea166ff84",
+    "/main.js": "08d0c7f17df2",
     "/manifest.json": "88bf5c4f2bcd",
     "/what-are-zaps/index.html": "5b63bca0bf72"
   }
