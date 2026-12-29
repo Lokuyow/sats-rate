@@ -1,5 +1,5 @@
 self.__OSATS_SW_MANIFEST = {
-  "version": "2.41.2",
+  "version": "2.41.3",
   "revision": "5b548b68d7d6",
   "assets": [
     "/assets/css/common.css",
