@@ -59,6 +59,13 @@ https://osats.money/?{デフォルト入力値のクエリ}&{小数点記号の�
 - USDJPY = BTCUSD, BTCJPY
 - ETHUSD = BTCETH, BTCUSD
 
+## 公開手順
+
+- アプリ本体（GitHub Pages）: `npm run release`
+- 共有画像・OGP 用の Cloudflare Worker: `npm run deploy:worker`
+
+どちらも main ブランチで実行します。`workers/` を変更した場合は Worker のデプロイも必要です。初回は `npm install` と `npx wrangler login` を実行してください。
+
 ## ライセンスおよび著作権
 
 このリポジトリは以下のライセンスおよび著作権に基づいています。
