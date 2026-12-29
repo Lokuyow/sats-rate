@@ -585,15 +585,20 @@ function formatNumberWithLocale(valueStr, params) {
     const s = String(valueStr).trim();
     if (!s) return s;
 
-    // 小数点の正規化
-    const normalized = s.includes(',') && !s.includes('.')
-        ? s.replace(/,/g, '.')
-        : s.replace(/,/g, '');
+    // 区切り文字の解釈はアプリ本体（assets/js/numberUtils.js の parseInput）にそろえる
+    // d=c はカンマが小数点でピリオドが桁区切り、それ以外（省略を含む）はその逆
+    const isDecimalComma = params.get('d') === 'c';
+    const groupSeparator = isDecimalComma ? '.' : ',';
+    const decimalSeparator = isDecimalComma ? ',' : '.';
+    const normalized = s.normalize('NFKC')
+        .replaceAll(groupSeparator, '')
+        .replace(decimalSeparator, '.');
+    if (!normalized) return s;
 
     const num = Number(normalized);
     if (Number.isNaN(num)) return s;
 
-    const locale = params.get('d') === 'c' ? 'de-DE' : 'en-US';
+    const locale = isDecimalComma ? 'de-DE' : 'en-US';
     const parts = normalized.split('.');
     const fracLength = Math.min(parts[1]?.length || 0, 8);
 

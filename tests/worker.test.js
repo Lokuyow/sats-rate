@@ -4,6 +4,7 @@
 import { describe, test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../workers/worker.js";
+import { parseInput } from "../assets/js/numberUtils.js";
 
 const VALID_PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -897,6 +898,34 @@ describe("workers/worker.js", () => {
         const subHtml = await subRes.text();
         assert.ok(subHtml.includes("<title>おいくらサッツ - 通貨</title>"));
         assert.equal(subHtml.includes("og:image:width"), false);
+      }
+    });
+
+    test("共有リンクの桁区切りと小数点をアプリ本体と同じ解釈でタイトルに出す", async () => {
+      const cases = [
+        { value: "1.234,56", d: "c", title: "1.234,56" },
+        { value: "1.234", d: "c", title: "1.234" },
+        { value: "1.234.567,8", d: "c", title: "1.234.567,8" },
+        { value: "1,234.56", d: "p", title: "1,234.56" },
+        { value: "1,234", d: null, title: "1,234" },
+        { value: "1,5", d: null, title: "15" },
+        { value: "１．２３４，５", d: "c", title: "1.234,5" },
+      ];
+
+      for (const { value, d, title } of cases) {
+        const params = new URLSearchParams({ usd: value, currencies: "usd-jpy" });
+        if (d) params.set("d", d);
+        const res = await worker.fetch(
+          new Request(`https://osats.money/?${params}`),
+          env,
+          mockCtx
+        );
+        const html = await res.text();
+        assert.ok(html.includes(`<title>${title} USD | おいくらサッツ</title>`), `${value} d=${d}`);
+
+        // タイトルの数値が、アプリが同じ URL から読み取る値と一致すること
+        const locale = d === "c" ? "de-DE" : "en-US";
+        assert.equal(parseInput(title, locale), parseInput(value, locale), `${value} d=${d}`);
       }
     });
 
