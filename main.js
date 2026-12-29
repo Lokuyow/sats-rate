@@ -81,6 +81,8 @@ let isServiceWorkerUpdateBusy = false;
 let hasUserEditedSinceInit = false;
 let startupBaseCurrencyValue = {};
 let initialRatesFetchPromise = null;
+// アプリから離れて戻った直後の、金額欄への最初のクリックで全選択するためのフラグ
+let shouldSelectAllOnNextClick = false;
 
 // 自動更新モードフラグ（初期値はローカルストレージから取得、未設定の場合はtrue）
 let autoUpdateEnabled = loadAutoUpdateEnabled(loadJsonFromStorage);
@@ -504,6 +506,7 @@ function updateUpdateButtonState(isUpdateReady, isBusy = isServiceWorkerUpdateBu
 
 function setupInputFieldEventListeners(element) {
   element.addEventListener("focus", handleFocus);
+  element.addEventListener("click", handleClickForSelectAll);
   element.addEventListener("contextmenu", handleContextMenu);
   element.addEventListener("input", handleCurrencyInput);
   element.addEventListener("keydown", function (event) {
@@ -666,6 +669,8 @@ function processGlobalValues(queryParamsBase) {
 // 単一の input パイプライン（整形 → 基準値更新 → 他通貨再計算）
 function handleCurrencyInput(event) {
   markUserEdited();
+  // 戻った後にそのまま入力を始めた場合は、以降のクリックで全選択しない
+  shouldSelectAllOnNextClick = false;
   const inputElement = event.target;
   const currencyId = inputElement.id;
   const inputValue = formatInputElement(inputElement, selectedLocale);
@@ -820,6 +825,9 @@ export function checkAndUpdateElements(options) {
 }
 
 function handleVisibilityChange() {
+  if (document.hidden) {
+    shouldSelectAllOnNextClick = true;
+  }
   rateUpdateController.handleVisibilityChange();
 }
 
@@ -831,6 +839,15 @@ async function updateElementsBasedOnTimestamp(options) {
 // 選択
 function handleFocus(event) {
   event.target.select();
+}
+
+// フォーカスしたまま離れて戻った場合は focus だけでは選択が保たれないため、クリックでも全選択する
+function handleClickForSelectAll(event) {
+  if (!shouldSelectAllOnNextClick) return;
+  shouldSelectAllOnNextClick = false;
+  const input = event.target;
+  // クリックの後にブラウザが選択を解除することがあるので、次のタスクで選択する
+  setTimeout(() => input.select(), 0);
 }
 
 function handleContextMenu(event) {
