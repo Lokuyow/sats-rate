@@ -55,7 +55,8 @@
     "up": "最新です"
   },
   "updateUI": {
-    "textContent": "更新があります"
+    "textContent": "更新があります",
+    "apply": "更新があります（タップで適用）"
   },
   "alerts": {
     "shareNotSupported": "お使いのブラウザはWeb共有APIをサポートしていません。別のブラウザを試してください。",

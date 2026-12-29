@@ -270,6 +270,10 @@ export async function initializeApp() {
 
   // その他の初期化処理
   subscribeToServiceWorkerUpdates(({ newVersionAvailable: updateReady, isCheckingForUpdates, isActivatingUpdate }) => {
+    // 閉じたお知らせを同じ更新で出し直さないよう、状態が変わったときだけ切り替える
+    if (updateReady !== isServiceWorkerUpdateReady) {
+      setUpdateBannerVisible(updateReady);
+    }
     isServiceWorkerUpdateReady = updateReady;
     isServiceWorkerUpdateBusy = isCheckingForUpdates || isActivatingUpdate;
     updateUpdateButtonState(updateReady, isServiceWorkerUpdateBusy);
@@ -286,6 +290,7 @@ export async function initializeApp() {
       console.error("An error occurred while scheduling service worker initialization:", error);
     });
   setupEventListeners();
+  setupUpdateBanner();
   updateLightningUiPlaceholder();
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("languageChange", updateLightningUiPlaceholder);
@@ -804,6 +809,28 @@ function handleVisibilityChange() {
     shouldSelectAllOnNextClick = true;
   }
   rateUpdateController.handleVisibilityChange();
+  // PWA は開いたままになりやすいので、戻ったときに新しい版を確認する（適用はユーザー操作で行う）
+  if (!document.hidden) {
+    void checkForServiceWorkerUpdates().catch((error) => {
+      console.error("An error occurred while checking for updates after returning to the app:", error);
+    });
+  }
+}
+
+function setUpdateBannerVisible(isVisible) {
+  const banner = document.getElementById("update-banner");
+  if (banner) {
+    banner.hidden = !isVisible;
+  }
+}
+
+function setupUpdateBanner() {
+  document.getElementById("update-banner-apply")?.addEventListener("click", () => {
+    void applyServiceWorkerUpdate().catch((error) => {
+      console.error("An error occurred while applying the update:", error);
+    });
+  });
+  document.getElementById("update-banner-close")?.addEventListener("click", () => setUpdateBannerVisible(false));
 }
 
 // レート更新ボタンを押したとき

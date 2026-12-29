@@ -402,6 +402,12 @@
     </section>
 
     <div id="notification" role="status" aria-live="polite"></div>
+    <div id="update-banner" role="status" hidden>
+      <button type="button" class="update-banner-apply" id="update-banner-apply"
+        vanilla-i18n="updateUI.apply">更新があります（タップで適用）</button>
+      <button type="button" class="update-banner-close" id="update-banner-close"
+        vanilla-i18n-aria-label="ariaLabels.closeNotification" aria-label="通知を閉じる">✕</button>
+    </div>
   </main>
 
 
@@ -439,15 +445,6 @@
   </footer>
 
 
-  <script src="./lib/pulltorefresh.umd.min.js"></script>
-  <script>
-    PullToRefresh.init({
-      mainElement: 'body',
-      onRefresh() {
-        window.location.reload();
-      }
-    });
-  </script>
   <script type="module" src="./main.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/anyzap@1" async></script>
 </body>

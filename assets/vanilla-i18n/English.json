@@ -55,7 +55,8 @@
     "up": "Up to date"
   },
   "updateUI": {
-    "textContent": "Updates available"
+    "textContent": "Updates available",
+    "apply": "Update available (tap to apply)"
   },
   "alerts": {
     "shareNotSupported": "Your browser does not support the Web Share API. Please try a different browser.",

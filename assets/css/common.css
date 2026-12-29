@@ -142,6 +142,44 @@ main {
   cursor: pointer;
 }
 
+/* 新しいバージョンのお知らせ: 画面下に固定し、入力の邪魔をしない */
+#update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 999;
+  display: flex;
+  align-items: center;
+  width: max-content;
+  max-width: calc(100vw - 20px);
+  background-color: var(--bg-color1);
+  border: 2px solid var(--input-bg-color);
+  border-radius: 6px;
+}
+
+#update-banner[hidden] {
+  display: none;
+}
+
+#update-banner button {
+  min-height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--main-text-color);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+#update-banner .update-banner-apply {
+  padding: 4px 4px 4px 12px;
+  font-weight: 500;
+}
+
+#update-banner .update-banner-close {
+  min-width: 40px;
+}
+
 /* ダークモード設定 */
 @media (prefers-color-scheme: light) {
   :root {
