@@ -1,6 +1,6 @@
 self.__OSATS_SW_MANIFEST = {
   "version": "2.41.3",
-  "revision": "13979b7ae8da",
+  "revision": "24d431ac4af7",
   "assets": [
     "/assets/css/common.css",
     "/assets/css/currencies.css",
@@ -237,7 +237,7 @@ self.__OSATS_SW_MANIFEST = {
     "/assets/vanilla-i18n/English.json": "e50ed1c03a6b",
     "/assets/vanilla-i18n/日本語.json": "feb17d72591f",
     "/currencies/index.html": "00042350fd28",
-    "/index.html": "b897e81e51f9",
+    "/index.html": "8c3af36df64b",
     "/lib/btc-fiat-rate.js": "b5ba144dab66",
     "/lib/sortable@1.15.2.js": "dcddba5de2d6",
     "/lib/vanilla-i18n.min.js": "7b496c249c2c",
